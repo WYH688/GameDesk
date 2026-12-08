@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!driver/
+!driver/**
+!game_desktop/
+!game_desktop/__init__.py
+!game_desktop/schemas.py
+driver/**/__pycache__
+driver/**/*.pyc

@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Game Desk · 游戏工作台</title>
+    <link rel="stylesheet" href="/static/app.css" />
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Game Desk 首页"
+        ><span class="brand-mark" aria-hidden="true"
+          ><i></i><i></i><i></i><i></i></span
+        >Game Desk<span class="brand-divider"></span
+        ><span class="brand-subtitle">游戏工作台</span></a
+      >
+      <div class="header-right">
+        <button id="open-settings" class="button subtle" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">全局设置</button>
+        <span id="runtime-status" class="runtime-status"
+          ><span class="status-dot"></span>正在检查运行环境</span
+        ><button
+          id="refresh-all"
+          class="icon-button"
+          title="刷新状态"
+          aria-label="刷新状态"
+        >
+          ↻
+        </button>
+      </div>
+    </header>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-heading">
+          <h2>独立桌面</h2>
+          <span id="session-count" class="count">0</span>
+        </div>
+        <button id="new-session" class="button primary new-button">
+          <span aria-hidden="true">＋</span>新建游戏桌面
+        </button>
+        <nav id="session-list" class="session-list" aria-label="游戏会话"></nav>
+        <div class="sidebar-footer">
+          <span class="isolation-symbol" aria-hidden="true">▣</span>
+          <p>每个游戏拥有独立桌面<br />随时查看或接管操作</p>
+        </div>
+      </aside>
+      <main class="main-panel">
+        <div id="welcome" class="welcome">
+          <div class="welcome-window" aria-hidden="true">
+            <div class="welcome-window-bar"><i></i><i></i><i></i></div>
+            <div class="welcome-grid">
+              <span>2</span><span>4</span><span>8</span><span>16</span>
+            </div>
+          </div>
+          <p class="eyebrow">你的游戏，独立运行</p>
+          <h1>给 Agent 一张游戏桌面</h1>
+          <p class="welcome-copy">
+            输入游戏地址和目标。Agent
+            会阅读玩法、观察画面并操作，你可以随时回来查看。
+          </p>
+          <button id="welcome-create" class="button primary">
+            创建第一个桌面 <span aria-hidden="true">↗</span>
+          </button>
+          <div class="demo-shortcuts">
+            <span>从示例开始</span><button data-demo="2048">2048 · 键盘</button
+            ><button data-demo="targets">目标点击 · 鼠标</button>
+          </div>
+        </div>
+        <section id="session-workspace" hidden>
+          <div class="session-heading">
+            <div class="session-title-group">
+              <div class="title-line">
+                <h1 id="session-name">游戏桌面</h1>
+                <span id="session-state" class="state-label">就绪</span>
+              </div>
+              <p id="session-url" class="session-url"></p>
+            </div>
+            <div class="view-tools">
+              <button
+                id="refresh-screen"
+                class="icon-button"
+                title="刷新画面"
+                aria-label="刷新画面"
+              >
+                ↻</button
+              ><a
+                id="open-viewer"
+                class="button subtle"
+                target="_blank"
+                rel="noopener noreferrer"
+                >独立查看 ↗</a
+              >
+            </div>
+          </div>
+          <div class="desktop-shell">
+            <div class="desktop-toolbar">
+              <span
+                ><i id="desktop-dot" class="status-dot"></i
+                ><span id="desktop-mode">只读观察</span></span
+              ><span id="desktop-caption">虚拟桌面 · 1280 × 800</span>
+            </div>
+            <div class="desktop-stage">
+              <iframe
+                id="desktop-viewer"
+                title="独立游戏桌面"
+                allow="clipboard-read; clipboard-write"
+                hidden
+              ></iframe
+              ><img id="desktop-screenshot" alt="虚拟桌面实时截图" hidden />
+              <div id="desktop-placeholder" class="desktop-placeholder">
+                <span class="loading-ring"></span>
+                <p>正在准备独立桌面…</p>
+              </div>
+            </div>
+          </div>
+          <div
+            id="session-error"
+            class="session-error"
+            role="alert"
+            hidden
+          ></div>
+          <div class="control-strip">
+            <div class="agent-controls">
+              <button id="start-agent" class="button primary">
+                ▶ 开始 Agent</button
+              ><button id="pause-agent" class="button" hidden>Ⅱ 暂停</button
+              ><button id="resume-agent" class="button primary" hidden>
+                ▶ 继续 Agent</button
+              ><button id="stop-agent" class="button danger-quiet" hidden>
+                ■ 停止
+              </button>
+            </div>
+            <button id="manual-control" class="button subtle">接管桌面</button>
+          </div>
+          <div class="run-details">
+            <div class="run-metrics">
+              <div>
+                <span>观察步骤</span
+                ><strong id="steps-metric">0 <small>/ 30</small></strong>
+              </div>
+              <div>
+                <span>模型调用</span
+                ><strong id="calls-metric">0 <small>/ 30</small></strong>
+              </div>
+              <div>
+                <span>运行时长</span
+                ><strong id="time-metric">0s <small>/ 300s</small></strong>
+              </div>
+            </div>
+            <details class="budget-details">
+              <summary>本局设置</summary>
+              <form id="budget-form" aria-describedby="budget-guidance">
+                <label
+                  >步骤<input
+                    id="max-steps"
+                    type="number"
+                    min="1"
+                    max="1000"
+                    value="30"
+                    required /></label
+                ><label
+                  >调用<input
+                    id="max-calls"
+                    type="number"
+                    min="1"
+                    max="1000"
+                    value="30"
+                    required /></label
+                ><label
+                  >秒数<input
+                    id="max-seconds"
+                    type="number"
+                    min="1"
+                    max="3600"
+                    value="300"
+                    required
+                /></label>
+                <button id="budget-save" class="button" type="submit">保存限额</button>
+                <p id="budget-guidance" class="budget-guidance">保存后在下次「开始 Agent」时生效；当前运行和「继续 Agent」沿用本次限额。</p>
+                <p id="budget-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+              </form>
+            </details>
+          </div>
+          <div class="session-bottom">
+            <span id="session-id"></span
+            ><button id="delete-session" class="text-button danger-text">
+              删除桌面
+            </button>
+          </div>
+        </section>
+      </main>
+      <aside id="inspector" class="inspector" hidden>
+        <div class="inspector-tabs" role="tablist" aria-label="会话工作区">
+          <button
+            id="tab-conversation"
+            class="active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-conversation"
+            data-panel="conversation"
+          >对话</button>
+          <button
+            id="tab-context"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-context"
+            data-panel="context"
+          >
+            目标与规则</button
+          ><button
+            id="tab-memory"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-memory"
+            data-panel="memory"
+          >
+            记忆</button
+          ><button
+            id="tab-events"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-events"
+            data-panel="events"
+          >
+            活动
+          </button>
+        </div>
+        <section
+          id="panel-conversation"
+          class="inspector-panel conversation-panel"
+          role="tabpanel"
+          aria-labelledby="tab-conversation"
+        >
+          <div class="conversation-heading">
+            <span class="eyebrow">与你的游戏 Agent 协作</span>
+            <p>告诉 Agent 接下来怎么做</p>
+          </div>
+          <div id="conversation-messages" class="conversation-messages" role="log" aria-live="polite" aria-relevant="additions text" aria-label="当前会话对话" tabindex="0"></div>
+          <form id="conversation-form" class="conversation-form">
+            <label for="conversation-input">给 Agent 的指令</label>
+            <textarea id="conversation-input" rows="3" maxlength="6000" placeholder="例如，先观察局面，优先保留最大的方块…" required></textarea>
+            <p id="conversation-error" class="form-error" role="alert" hidden></p>
+            <div class="conversation-footer">
+              <span id="conversation-status" role="status">消息将在下一次决策时读取</span>
+              <button id="conversation-send" class="button primary" type="submit">发送 ↗</button>
+            </div>
+            <p class="composer-hint">Ctrl / ⌘ + Enter 发送 · Enter 换行</p>
+          </form>
+        </section>
+        <section
+          id="panel-context"
+          class="inspector-panel"
+          role="tabpanel"
+          aria-labelledby="tab-context"
+          hidden
+        >
+          <div class="panel-section">
+            <h2>本局目标</h2>
+            <p id="goal-text" class="goal-text"></p>
+          </div>
+          <div class="panel-section">
+            <h2>规则与玩法</h2>
+            <div id="rules-list" class="rules-list"></div>
+            <form id="rules-form" class="rules-form" aria-describedby="rules-scope">
+              <label for="rules-content">本游戏规则</label>
+              <p id="rules-scope" class="field-hint">仅用于当前对话的游戏</p>
+              <textarea id="rules-content" rows="4" maxlength="20000" placeholder="补充这个小游戏的玩法、操作或胜负条件…" aria-describedby="rules-scope rules-error" required></textarea>
+              <p id="rules-error" class="form-error" role="alert" hidden></p>
+              <div class="rules-form-footer">
+                <p id="rules-status" class="form-feedback" role="status" aria-live="polite"></p>
+                <button id="rules-save" class="button" type="submit">保存规则</button>
+              </div>
+            </form>
+          </div>
+          <p id="memory-scope-notice" class="panel-note scope-notice" role="status" hidden></p>
+          <div class="panel-note">
+            规则和经验仅保存在当前对话中。即使游戏地址相同，新对话也会独立开始。
+          </div>
+        </section>
+        <section
+          id="panel-memory"
+          class="inspector-panel"
+          role="tabpanel"
+          aria-labelledby="tab-memory"
+          hidden
+        >
+          <div class="panel-section memory-intro">
+            <h2>游戏记忆 <span id="memory-count" class="count">0</span></h2>
+            <p>仅用于当前对话的游戏：规则、策略与每局经验</p>
+          </div>
+          <div id="memory-list" class="memory-list"></div>
+          <form id="memory-form" class="memory-form">
+            <label for="memory-content">补充当前对话的经验或笔记</label
+            ><textarea
+              id="memory-content"
+              rows="4"
+              maxlength="12000"
+              placeholder="例如，空格键可以暂停游戏…"
+              required
+            ></textarea
+            ><button class="button" type="submit">保存到记忆</button>
+          </form>
+        </section>
+        <section
+          id="panel-events"
+          class="inspector-panel"
+          role="tabpanel"
+          aria-labelledby="tab-events"
+          hidden
+        >
+          <section class="panel-section model-traces-section" aria-labelledby="trace-heading">
+            <h2 id="trace-heading">模型调用</h2>
+            <p class="muted">查看每次模型请求及其原始回复</p>
+          </section>
+          <p id="trace-retention" class="panel-note trace-retention">
+            模型请求、回复与截图仅保存在本机，直到删除此对话。
+          </p>
+          <p id="trace-load-state" class="trace-load-state" role="status" aria-live="polite"></p>
+          <ol id="trace-list" class="trace-list" aria-label="模型调用记录"></ol>
+          <section id="trace-detail" class="trace-detail" aria-label="模型调用详情" hidden>
+            <div class="trace-detail-heading">
+              <h3>调用详情</h3>
+              <p id="trace-status" class="trace-status"></p>
+            </div>
+            <p id="trace-error" class="trace-error" role="alert" hidden></p>
+            <div class="trace-content-block">
+              <h4>请求 JSON</h4>
+              <pre id="trace-request" class="trace-code"></pre>
+            </div>
+            <div class="trace-content-block">
+              <h4>截图</h4>
+              <img id="trace-screenshot" class="trace-screenshot" alt="本次模型调用的游戏截图" hidden>
+            </div>
+            <div class="trace-content-block">
+              <h4>原始回复</h4>
+              <pre id="trace-response" class="trace-code trace-response"></pre>
+            </div>
+          </section>
+          <div class="panel-section event-section-heading">
+            <h2>Agent 活动</h2>
+            <p class="muted">最近的观察、决策与操作</p>
+          </div>
+          <ol id="event-list" class="event-list"></ol>
+        </section>
+      </aside>
+    </div>
+    <dialog id="create-dialog" aria-labelledby="create-title">
+      <form id="create-form" class="create-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="eyebrow">新的游戏会话</p>
+            <h2 id="create-title">创建独立桌面</h2>
+          </div>
+          <button
+            id="close-create"
+            type="button"
+            class="icon-button"
+            aria-label="关闭"
+          >
+            ×
+          </button>
+        </div>
+        <div class="demo-options">
+          <button type="button" data-demo="2048">试试 2048</button
+          ><button type="button" data-demo="targets">试试目标点击</button>
+        </div>
+        <label
+          >游戏地址<input
+            id="game-url"
+            type="url"
+            placeholder="https://example.com/game"
+            required /></label
+        ><label
+          >桌面名称 <span class="optional">可选</span
+          ><input
+            id="game-name"
+            maxlength="160"
+            placeholder="给这局游戏起个名字" /></label
+        ><label
+          >希望 Agent 完成什么？<textarea
+            id="game-goal"
+            rows="2"
+            maxlength="4000"
+            placeholder="阅读游戏规则，开始游戏并尽量取得高分。"
+            required
+          ></textarea>
+        </label>
+        <details class="rules-details">
+          <summary>提供规则或玩法说明</summary>
+          <p class="field-hint">仅用于当前对话的游戏。新对话有独立规则和记忆，即使游戏地址相同。</p>
+          <label
+            >规则地址 <span class="optional">每行一个，可选</span
+            ><textarea
+              id="rules-urls"
+              rows="2"
+              placeholder="https://example.com/how-to-play"
+            ></textarea></label
+          ><label
+            >规则文字 <span class="optional">可选</span
+            ><textarea
+              id="rules-text"
+              rows="3"
+              maxlength="20000"
+              placeholder="可以直接粘贴游戏说明"
+            ></textarea>
+          </label>
+        </details>
+        <fieldset class="create-budget budget-fieldset" aria-describedby="create-budget-hint">
+          <legend>本局运行限额</legend>
+          <div class="budget-heading">
+            <p id="create-budget-hint" class="field-hint">默认限额只用于新建会话，你可以为本局单独调整。</p>
+            <button id="create-reset-budget" class="text-button" type="button">使用全局默认</button>
+          </div>
+          <div class="budget-fields">
+            <label for="create-max-steps">观察步骤<input id="create-max-steps" type="number" min="1" max="1000" step="1" value="30" required /></label>
+            <label for="create-max-calls">模型调用<input id="create-max-calls" type="number" min="1" max="1000" step="1" value="30" required /></label>
+            <label for="create-max-seconds">运行秒数<input id="create-max-seconds" type="number" min="1" max="3600" step="1" value="300" required /></label>
+          </div>
+        </fieldset>
+        <p id="create-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-footer">
+          <span>桌面准备好后，你可以开始 Agent。</span
+          ><button id="create-submit" class="button primary" type="submit">
+            创建桌面 ↗
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <div class="settings-shell">
+        <div class="dialog-heading">
+          <div><p class="eyebrow">GAME DESK · 偏好设置</p><h2 id="settings-title">全局设置</h2></div>
+          <button id="close-settings" class="icon-button" type="button" aria-label="关闭设置">×</button>
+        </div>
+        <p class="settings-intro">设置模型连接，并为新的游戏桌面准备合适的运行限额。</p>
+        <p id="settings-load-status" class="settings-load-status" role="status" aria-live="polite">正在读取设置…</p>
+        <form id="settings-form" class="settings-form">
+          <section class="settings-section" aria-labelledby="settings-connection-title">
+            <h3 id="settings-connection-title">模型</h3>
+            <div class="settings-field">
+              <div class="settings-label-row"><label for="settings-base-url">API 地址</label><span id="settings-source-base-url" class="settings-source">默认值</span></div>
+              <input id="settings-base-url" type="url" placeholder="https://api.openai.com/v1" aria-describedby="settings-base-url-hint" />
+              <p id="settings-base-url-hint" class="field-hint">Responses API 地址：主机根自动使用 /v1/responses；也可填以 /v1 结尾的根地址。请勿填 /models。</p>
+            </div>
+            <div class="settings-field">
+              <div class="settings-label-row"><label for="settings-model">模型名称</label><span id="settings-source-model" class="settings-source">默认值</span></div>
+              <input id="settings-model" type="text" placeholder="输入模型名称" required />
+            </div>
+            <div class="settings-field settings-vision-field">
+              <div class="settings-label-row">
+                <label for="settings-vision" class="settings-checkbox"><input id="settings-vision" type="checkbox" /><span>发送画面给模型</span></label>
+                <span id="settings-source-vision" class="settings-source">默认值</span>
+              </div>
+              <p class="field-hint">启用后，Agent 会将游戏截图用于观察和决策；需要支持视觉的模型。</p>
+            </div>
+            <div class="settings-field">
+              <div class="settings-label-row"><label for="settings-timeout">请求超时 <span class="optional">秒</span></label><span id="settings-source-request-timeout" class="settings-source">默认值</span></div>
+              <input id="settings-timeout" type="number" min="0" max="600" step="any" required aria-describedby="settings-timeout-hint" />
+              <p id="settings-timeout-hint" class="field-hint">大于 0，最多 600 秒。</p>
+            </div>
+          </section>
+          <fieldset class="settings-section budget-fieldset" aria-describedby="settings-budget-hint">
+            <legend class="settings-label-row"><span>游戏默认值</span><span id="settings-source-default-budget" class="settings-source">默认值</span></legend>
+            <p id="settings-budget-hint" class="field-hint">保存后仅作为新建会话的默认值。每个游戏桌面都可以单独调整限额。</p>
+            <div class="budget-fields">
+              <label for="settings-max-steps">观察步骤<input id="settings-max-steps" type="number" min="1" max="1000" step="1" value="30" required /></label>
+              <label for="settings-max-calls">模型调用<input id="settings-max-calls" type="number" min="1" max="1000" step="1" value="30" required /></label>
+              <label for="settings-max-seconds">运行秒数<input id="settings-max-seconds" type="number" min="1" max="3600" step="1" value="300" required /></label>
+            </div>
+          </fieldset>
+          <p id="settings-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+          <div class="settings-actions">
+            <button id="settings-reset" class="button subtle" type="button">还原已保存设置</button>
+            <button id="settings-save" class="button primary" type="submit">保存设置</button>
+          </div>
+        </form>
+        <form id="api-key-form" class="settings-key-form" aria-labelledby="settings-key-title">
+          <div class="settings-section-heading">
+            <h3 id="settings-key-title">API 密钥</h3>
+            <span id="settings-key-source" class="settings-source">未配置</span>
+          </div>
+          <p id="settings-key-status" class="settings-key-status" role="status" aria-live="polite">正在检查密钥状态…</p>
+          <div class="settings-field">
+            <label for="settings-api-key">写入新密钥</label>
+            <input id="settings-api-key" type="password" autocomplete="new-password" value="" placeholder="粘贴 API 密钥" aria-describedby="settings-key-note" />
+            <p id="settings-key-note" class="field-hint">密钥只写入，不会回显。留空不会更改已保存的密钥；清除本地密钥后，可用的环境变量密钥仍可生效。</p>
+          </div>
+          <p id="settings-key-feedback" class="form-feedback" role="status" aria-live="polite"></p>
+          <div class="settings-actions">
+            <button id="settings-key-clear" class="button danger-quiet" type="button">清除本地密钥</button>
+            <button id="settings-key-save" class="button" type="submit">保存密钥</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+  </body>
+</html>

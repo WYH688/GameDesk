@@ -1,0 +1,374 @@
+import base64
+import json
+
+import httpx
+import pytest
+
+from game_desktop.planner import ModelPlanner, PlannerError, fetch_rules, planning_episode_content
+from game_desktop.memory import MemoryStore
+from game_desktop.schemas import Decision
+
+
+def responses_body(text, *, include_output_text=True):
+    body = {
+        'id': 'resp_test', 'object': 'response',
+        'output': [{'type': 'message', 'role': 'assistant', 'content': [
+            {'type': 'output_text', 'text': text},
+        ]}],
+    }
+    if include_output_text:
+        body['output_text'] = text
+    return body
+
+
+@pytest.mark.parametrize(('base_url', 'expected_path'), [
+    ('https://model.example', '/v1/responses'),
+    ('https://model.example/v1', '/v1/responses'),
+    ('https://model.example/v1/models', '/v1/responses'),
+    ('https://proxy.example/openai/custom', '/openai/custom/responses'),
+])
+def test_responses_endpoint_adds_standard_version_only_for_origin_urls(base_url, expected_path):
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json=responses_body('{"outcome":"done"}'))
+
+    result = ModelPlanner(
+        base_url, 'model', 'secret', client=httpx.Client(transport=httpx.MockTransport(handle)),
+    ).decide({'text': ''}, 'win', [], [])
+
+    assert result.outcome == 'done'
+    assert paths == [expected_path]
+
+
+def test_model_receives_visual_observation_and_previous_memories():
+    requests = []
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=responses_body(json.dumps({'thought': 'Read help', 'actions': [{'type': 'press', 'key': 'left'}]})))
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    planner = ModelPlanner('https://model.example/v1', 'vision-model', 'secret', client=client)
+    result = planner.decide({'png_base64': 'YWJj', 'text': 'Game help', 'width': 1280, 'height': 800}, 'win', [{'kind': 'rules', 'content': 'arrows move', 'source': 'page'}], [])
+    assert result.actions[0].key == 'left'
+    assert requests[0]['input'][0]['content'][1]['image_url'].startswith('data:image/png;base64,')
+    assert 'arrows move' in requests[0]['input'][0]['content'][0]['text']
+    assert requests[0]['instructions']
+    assert requests[0]['text']['format']['type'] == 'json_object'
+    assert requests[0]['max_output_tokens'] == 2048
+    assert 'messages' not in requests[0] and 'response_format' not in requests[0]
+
+
+@pytest.mark.parametrize('content', ['not JSON', '{"actions":[{"type":"shell"}]}', '{"actions":[{"type":"hold","key":"up","duration_ms":9000}]}'])
+def test_invalid_model_output_fails_explicitly(content):
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=responses_body(content))))
+    with pytest.raises(PlannerError):
+        ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide({'text': ''}, 'win', [], [])
+
+
+@pytest.mark.parametrize('action', [
+    {'click': [333, 209]},
+    {'action': 'click', 'x': 333, 'y': 209},
+])
+def test_model_normalizes_observed_click_action_shapes(action):
+    content = json.dumps({'thought': 'Click target 1', 'actions': [action]})
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=responses_body(content)),
+    ))
+
+    result = ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+        {'text': ''}, 'click target 1', [], [],
+    )
+
+    assert len(result.actions) == 1
+    assert result.actions[0].type == 'click'
+    assert (result.actions[0].x, result.actions[0].y) == (333, 209)
+
+
+@pytest.mark.parametrize('action', [
+    {'click': [333]},
+    {'action': 'press', 'key': 'enter'},
+    {'type': 'click', 'action': 'click', 'x': 333, 'y': 209},
+])
+def test_model_does_not_normalize_ambiguous_or_malformed_action_shapes(action):
+    content = json.dumps({'thought': 'Click target 1', 'actions': [action]})
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=responses_body(content)),
+    ))
+
+    with pytest.raises(PlannerError, match='invalid game decision'):
+        ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+            {'text': ''}, 'click target 1', [], [],
+        )
+
+
+def test_model_prompt_shows_the_required_action_json_shape():
+    from game_desktop.planner import SYSTEM_PROMPT
+
+    assert '{"type":"click","x":333,"y":209}' in SYSTEM_PROMPT
+
+
+def test_model_extracts_output_text_from_output_items_when_convenience_field_is_missing():
+    decision_text = '{"thought":"Read the board","outcome":"done"}'
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=responses_body(decision_text, include_output_text=False)),
+    ))
+
+    result = ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+        {'text': ''}, 'win', [], [],
+    )
+
+    assert result.outcome == 'done'
+
+
+def test_rules_reader_extracts_text_and_caps_response():
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, headers={'content-type': 'text/html'}, text='<html><script>ignore()</script><h1>Rules</h1><p>Click blue targets.</p></html>')))
+    text = fetch_rules('https://example.com/help', client=client)
+    assert 'Click blue targets.' in text
+    assert 'ignore()' not in text
+    assert 'https://example.com/help' in text
+
+
+def test_model_receives_bounded_session_conversation_as_task_data():
+    requests = []
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=responses_body('{"thought":"Use the safer route","actions":[]}'))
+    planner = ModelPlanner('https://model.example/v1', 'model', 'secret', client=httpx.Client(transport=httpx.MockTransport(handle)))
+    messages = [dict(id=index, role='assistant', content='Old update ' + str(index), status='processed') for index in range(30)]
+    guidance = dict(id=30, role='user', content='Use the left route ' + 'x' * 5981, status='processing')
+    messages.append(guidance)
+
+    planner.decide({'text': ''}, 'win', [], [], messages=messages)
+
+    context = json.loads(requests[0]['input'][0]['content'][0]['text'])
+    assert len(context['conversation']) == 20
+    assert sum(len(row['content']) for row in context['conversation']) <= 24000
+    assert context['conversation'][-1] == guidance
+    assert context['conversation'][0]['content'] == 'Old update 11'
+    assert len(requests[0]['input']) == 1
+    assert 'conversation' in requests[0]['instructions'].lower()
+
+
+def test_model_history_omits_past_stored_knowledge_and_keeps_activity_context():
+    requests = []
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=responses_body('{"outcome":"done"}'))
+    planner = ModelPlanner('https://model.example/v1', 'model', 'secret',
+                           client=httpx.Client(transport=httpx.MockTransport(handle)))
+    decision = {'id': 1, 'kind': 'decision', 'payload': {
+        'rules': 'Deleted rule', 'memory': 'Edited strategy', 'thought': 'Target visible',
+        'actions': [{'type': 'press', 'key': 'left'}], 'outcome': 'continue',
+    }}
+    completed = {'id': 2, 'kind': 'completed', 'payload': {'summary': 'Historical strategy text', 'outcome': 'done'}}
+    progress = {'id': 3, 'role': 'assistant', 'content': 'Historical thought text', 'status': 'processed',
+                'metadata': {'kind': 'progress'}}
+    result = {'id': 4, 'role': 'assistant', 'content': 'Run finished.', 'status': 'processed',
+              'metadata': {'kind': 'result'}}
+    user = {'id': 5, 'role': 'user', 'content': 'Use the arrows', 'status': 'processed', 'metadata': {}}
+    original = json.loads(json.dumps([decision, completed, progress, result, user]))
+
+    planner.decide({'text': ''}, 'win', [{'kind': 'rules', 'content': 'Current rule'}], [decision, completed],
+                   messages=[progress, result, user])
+
+    system = requests[0]['instructions'].lower()
+    context = json.loads(requests[0]['input'][0]['content'][0]['text'])
+    assert context['recent_history'][0] == {
+        **decision, 'payload': {key: value for key, value in decision['payload'].items()
+                                if key not in ('rules', 'memory', 'thought')},
+    }
+    assert context['recent_history'][1] == {'id': 2, 'kind': 'completed', 'payload': {'outcome': 'done'}}
+    assert [row['content'] for row in context['conversation']] == ['Run finished.', 'Use the arrows']
+    assert [decision, completed, progress, result, user] == original
+    assert context['memories'][0]['content'] == 'Current rule'
+    assert 'authoritative' in system and 'obsolete' in system and 'edited or deleted' in system
+
+
+def test_legacy_episode_projection_drops_only_manager_copied_final_knowledge():
+    assert planning_episode_content(
+        'Goal: Play. Result: done; steps=2; calls=3. Old strategy text',
+    ) == 'Goal: Play. Result: done; steps=2; calls=3.'
+    ordinary = 'Level one ended after opening the bridge.'
+    assert planning_episode_content(ordinary) == ordinary
+
+
+def test_model_trace_success_persists_request_screenshot_and_exact_response(tmp_path, monkeypatch):
+    screenshot = b'\x89PNG\r\ntrace-image-bytes'
+    response_body = json.dumps(responses_body('{"thought":"seen","outcome":"done"}'), separators=(',', ':')) + '\n'
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert trace_ids
+        pending = store.get_model_trace('session-a', trace_ids[0])
+        assert pending['status'] == 'pending'
+        return httpx.Response(200, text=response_body)
+
+    store = MemoryStore(tmp_path/'trace.db')
+    trace_ids = []
+
+    def started(model, endpoint, payload, screenshot_png):
+        trace_id = store.add_model_trace('session-a', model, endpoint, payload, screenshot_png)
+        trace_ids.append(trace_id)
+        return trace_id
+
+    def finished(trace_id, status, http_status, response_body, error):
+        assert store.finish_model_trace('session-a', trace_id, status, http_status, response_body, error)
+
+    original_json = httpx.Response.json
+    def response_json(response, *args, **kwargs):
+        assert trace_ids
+        saved = store.get_model_trace('session-a', trace_ids[0])
+        assert saved['status'] == 'response_received'
+        assert saved['http_status'] == 200 and saved['response_body'] == response_body
+        return original_json(response, *args, **kwargs)
+    monkeypatch.setattr(httpx.Response, 'json', response_json)
+    original_validate = Decision.model_validate
+    def model_validate(cls, value, *args, **kwargs):
+        saved = store.get_model_trace('session-a', trace_ids[0])
+        assert saved['status'] == 'response_received' and saved['response_body'] == response_body
+        return original_validate(value, *args, **kwargs)
+    monkeypatch.setattr(Decision, 'model_validate', classmethod(model_validate))
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'vision-model', 'api-key-secret',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+
+    result = planner.decide_with_trace(
+        {'png_base64': base64.b64encode(screenshot).decode('ascii'), 'text': 'Game help', 'width': 640, 'height': 480},
+        'win', [{'kind': 'rules', 'content': 'arrows move'}], [], trace_started=started, trace_finished=finished,
+    )
+
+    assert result.outcome == 'done'
+    trace = store.get_model_trace('session-a', trace_ids[0])
+    assert trace['status'] == 'success' and trace['http_status'] == 200
+    assert trace['response_body'] == response_body
+    assert trace['screenshot_png'] == screenshot
+    assert requests[0].url.path == '/v1/responses'
+    assert requests[0].read() and json.loads(requests[0].content)['input'][0]['content'][1]['image_url'].endswith(
+        base64.b64encode(screenshot).decode('ascii')
+    )
+    assert trace['request_json']['model'] == 'vision-model'
+    assert trace['request_json']['input'][0]['content'][1]['image_url'] == '[image data stored separately]'
+    posted_payload = json.loads(requests[0].content)
+    saved_request = trace['request_json']
+    expected_request = json.loads(json.dumps(posted_payload))
+    expected_request['input'][0]['content'][1]['image_url'] = '[image data stored separately]'
+    assert saved_request == expected_request
+    assert trace['endpoint'] == 'https://model.example/v1/responses'
+    assert saved_request['instructions']
+    assert saved_request['text']['format']['type'] == 'json_object'
+    assert saved_request['max_output_tokens'] == 2048
+    assert saved_request['input'][0]['content'][0]['type'] == 'input_text'
+    assert saved_request['input'][0]['content'][1]['type'] == 'input_image'
+    assert 'messages' not in saved_request and 'response_format' not in saved_request
+    assert 'api-key-secret' not in repr(trace)
+    assert 'Authorization' not in repr(trace)
+    assert requests[0].headers['Authorization'] == 'Bearer api-key-secret'
+
+
+@pytest.mark.parametrize(('body', 'expected_status', 'expected_error'), [
+    ('not-json', 'invalid_json', 'Invalid JSON response'),
+    (json.dumps(responses_body('{"actions":[{"type":"shell"}]}')),
+     'invalid_decision', 'Invalid game decision'),
+])
+def test_model_trace_retains_raw_invalid_reply_and_parse_category(tmp_path, body, expected_status, expected_error):
+    store = MemoryStore(tmp_path/'invalid.db')
+    trace_ids = []
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'secret',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body))),
+    )
+    started = lambda model, endpoint, payload, screenshot: (
+        trace_ids.append(store.add_model_trace('s', model, endpoint, payload, screenshot)) or trace_ids[-1]
+    )
+    finished = lambda trace_id, status, http_status, response_body, error: store.finish_model_trace(
+        's', trace_id, status, http_status, response_body, error,
+    )
+
+    with pytest.raises(PlannerError):
+        planner.decide_with_trace({'text': ''}, 'win', [], [], trace_started=started, trace_finished=finished)
+
+    trace = store.get_model_trace('s', trace_ids[0])
+    assert trace['status'] == expected_status
+    assert trace['http_status'] == 200
+    assert trace['response_body'] == body
+    assert expected_error.lower() in trace['error'].lower()
+
+
+def test_model_trace_redacts_configured_key_and_authorization_headers_from_each_response_callback(tmp_path):
+    secret = 'audit-synthetic-api-key'
+    basic_value = 'YXVkaXQtc3ludGhldGljLWFwaS1rZXk6c2VjcmV0'
+    response_body = (
+        f'upstream diagnostic: Authorization: Bearer {secret}; detail=keep-this. '
+        f'Authorization: Basic {basic_value}; status=denied'
+    )
+    store = MemoryStore(tmp_path/'echoed-key.db')
+    trace_ids = []
+    callback_bodies = []
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', secret,
+        client=httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(401, text=response_body),
+        )),
+    )
+    started = lambda model, endpoint, payload, screenshot: (
+        trace_ids.append(store.add_model_trace('session-a', model, endpoint, payload, screenshot))
+        or trace_ids[-1]
+    )
+
+    def finished(trace_id, status, http_status, response_body, error):
+        callback_bodies.append(response_body)
+        store.finish_model_trace('session-a', trace_id, status, http_status, response_body, error)
+
+    with pytest.raises(PlannerError):
+        planner.decide_with_trace({}, 'win', [], [], trace_started=started, trace_finished=finished)
+
+    trace = store.get_model_trace('session-a', trace_ids[0])
+    assert trace['status'] == 'http_error'
+    assert callback_bodies and all(body == trace['response_body'] for body in callback_bodies)
+    assert secret not in trace['response_body']
+    assert basic_value not in trace['response_body']
+    assert 'Authorization: Bearer [REDACTED]' in trace['response_body']
+    assert 'Authorization: Basic [REDACTED]' in trace['response_body']
+    assert 'detail=keep-this' in trace['response_body']
+    assert 'status=denied' in trace['response_body']
+
+
+def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path):
+    store = MemoryStore(tmp_path/'errors.db')
+    cases = [
+        ('http_error', httpx.Response(429, text='rate limit payload'), 'HTTP 429'),
+        ('http_error', httpx.Response(302, text='redirect payload'), 'HTTP 302'),
+        ('network_error', httpx.ConnectError('Bearer api-key-secret https://model.example/?token=secret'), 'Network request failed'),
+    ]
+    for index, (expected_status, failure, expected_error) in enumerate(cases):
+        trace_ids = []
+
+        def handle(request):
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+
+        planner = ModelPlanner(
+            'https://model.example/v1', 'model', 'api-key-secret',
+            client=httpx.Client(transport=httpx.MockTransport(handle)),
+        )
+        started = lambda model, endpoint, payload, screenshot: (
+            trace_ids.append(store.add_model_trace(f's{index}', model, endpoint, payload, screenshot)) or trace_ids[-1]
+        )
+        finished = lambda trace_id, status, http_status, response_body, error: store.finish_model_trace(
+            f's{index}', trace_id, status, http_status, response_body, error,
+        )
+        with pytest.raises(PlannerError):
+            planner.decide_with_trace({'text': ''}, 'win', [], [], trace_started=started, trace_finished=finished)
+        trace = store.get_model_trace(f's{index}', trace_ids[0])
+        assert trace['status'] == expected_status
+        assert expected_error.lower() in trace['error'].lower()
+        if expected_status == 'http_error':
+            assert trace['http_status'] == failure.status_code and trace['response_body'] == failure.text
+        else:
+            assert trace['http_status'] is None and trace['response_body'] == ''
+            assert 'api-key-secret' not in trace['error'] and 'Bearer' not in trace['error']

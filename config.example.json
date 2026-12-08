@@ -1,0 +1,11 @@
+{
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-4.1",
+  "vision": true,
+  "request_timeout": 45,
+  "default_budget": {
+    "max_steps": 30,
+    "max_calls": 30,
+    "max_seconds": 300
+  }
+}

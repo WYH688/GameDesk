@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>目标点击 · Target Garden</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f3f1e7;
+        color: #25402f;
+        font-family: Geist, "Microsoft YaHei", sans-serif;
+      }
+      main {
+        max-width: 1030px;
+        margin: 0 auto;
+        padding: 30px 35px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 18px;
+      }
+      h1 {
+        font-size: 30px;
+        letter-spacing: -1px;
+        margin: 0;
+        font-weight: 600;
+      }
+      .score {
+        display: flex;
+        gap: 25px;
+      }
+      .score div {
+        display: flex;
+        flex-direction: column;
+        font-size: 11px;
+        color: #8c9d7d;
+      }
+      .score strong {
+        font-size: 22px;
+        color: #45683e;
+        font-weight: 500;
+      }
+      #board {
+        height: 415px;
+        position: relative;
+        background: #dfe7d1;
+        border: 1px solid #c9d5b7;
+        border-radius: 14px;
+        overflow: hidden;
+        background-image: radial-gradient(#b7c5a0 1px, transparent 1px);
+        background-size: 25px 25px;
+      }
+      .target {
+        position: absolute;
+        width: 76px;
+        height: 76px;
+        border-radius: 50%;
+        border: 5px solid #fffdf4;
+        background: #487b47;
+        color: white;
+        box-shadow: 0 5px 12px #1f452529;
+        font-size: 25px;
+        font-weight: 600;
+        cursor: pointer;
+        transform: translate(-50%, -50%);
+      }
+      .target:hover {
+        background: #2b6334;
+        box-shadow: 0 7px 18px #1f452540;
+      }
+      .target:focus-visible {
+        outline: 4px solid #e5b74f;
+        outline-offset: 4px;
+      }
+      .target.hit {
+        background: #b0bf9d;
+        box-shadow: none;
+        border-color: #cdd9bd;
+        cursor: default;
+      }
+      .target.hit:after {
+        content: "✓";
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: #f5f9ed;
+        background: #9bae86;
+        border-radius: 50%;
+      }
+      #overlay {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: #e1e8d7f0;
+        text-align: center;
+      }
+      #overlay[hidden] {
+        display: none;
+      }
+      #overlay h2 {
+        font-size: 30px;
+        font-weight: 500;
+        margin: 0 0 12px;
+      }
+      #overlay p {
+        font-size: 13px;
+        color: #7d906e;
+        margin: 0 0 25px;
+      }
+      .primary {
+        background: #315f3b;
+        color: white;
+        border: 1px solid #315f3b;
+        padding: 12px 26px;
+        border-radius: 6px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      .primary:hover {
+        background: #23492c;
+      }
+      .rule-card {
+        display: flex;
+        gap: 40px;
+        margin-top: 22px;
+        padding: 22px 0;
+        border-top: 1px solid #dbe1cc;
+      }
+      .rule-card h2 {
+        font-size: 13px;
+        white-space: nowrap;
+        margin: 0;
+      }
+      .rule-card p {
+        font-size: 12px;
+        line-height: 1.9;
+        margin: 0;
+        color: #788c68;
+      }
+      #message {
+        margin-top: 14px;
+        font-size: 13px;
+        min-height: 24px;
+        color: #687f56;
+      }
+      #message.error {
+        color: #aa5d35;
+      }
+      footer {
+        display: flex;
+        justify-content: space-between;
+        color: #a0ad92;
+        font-size: 10px;
+        margin-top: 6px;
+      }
+      #restart {
+        font: inherit;
+        border: 0;
+        border-bottom: 1px solid #a2b090;
+        background: transparent;
+        color: #7d916c;
+        cursor: pointer;
+      }
+      button:disabled {
+        cursor: default;
+      }
+      .next {
+        font-size: 12px;
+        color: #7d916c;
+        font-weight: 400;
+        letter-spacing: 0;
+        margin-left: 16px;
+      }
+      @media (max-width: 700px) {
+        main {
+          padding: 22px 18px;
+        }
+        h1 {
+          font-size: 24px;
+        }
+        .score {
+          gap: 13px;
+        }
+        .score strong {
+          font-size: 18px;
+        }
+        #board {
+          height: 380px;
+        }
+        .target {
+          width: 65px;
+          height: 65px;
+          font-size: 21px;
+        }
+        .rule-card {
+          gap: 20px;
+        }
+        .next {
+          display: block;
+          margin: 8px 0 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>目标点击<span id="next-label" class="next">准备开始</span></h1>
+        <div class="score">
+          <div>已完成<strong id="progress">0 / 5</strong></div>
+          <div>失误<strong id="mistakes">0</strong></div>
+        </div>
+      </header>
+      <div id="board" aria-label="目标点击游戏区域">
+        <div id="targets"></div>
+        <div id="overlay">
+          <h2 id="overlay-title">按顺序，找到每个目标。</h2>
+          <p id="overlay-description">
+            从 1 到 5，点击数字。每完成一个，再继续下一个。
+          </p>
+          <button id="start" class="primary">开始游戏</button>
+        </div>
+      </div>
+      <p id="message" role="status">点击「开始游戏」进入游戏。</p>
+      <div class="rule-card">
+        <h2>游戏规则</h2>
+        <p>
+          点击「开始游戏」后，使用鼠标按顺序点击数字
+          1、2、3、4、5。只有点击当前需要的数字才计为完成。点错数字会增加一次失误，仍可继续。完成全部
+          5 个目标即获胜，页面会显示「游戏胜利」。点击「重新开始」可以重玩。
+        </p>
+      </div>
+      <footer>
+        <span>Target Garden · 鼠标交互示例</span
+        ><button id="restart">重新开始</button>
+      </footer>
+    </main>
+    <script>
+      "use strict";
+      const positions = [
+        [18, 27],
+        [57, 68],
+        [79, 25],
+        [29, 73],
+        [51, 29],
+      ];
+      let next = 1;
+      let mistakes = 0;
+      let playing = false;
+      function message(text, error = false) {
+        document.getElementById("message").textContent = text;
+        document.getElementById("message").classList.toggle("error", error);
+      }
+      function startGame() {
+        next = 1;
+        mistakes = 0;
+        playing = true;
+        document.getElementById("overlay").hidden = true;
+        document.getElementById("progress").textContent = "0 / 5";
+        document.getElementById("mistakes").textContent = "0";
+        document.getElementById("next-label").textContent = "下一个目标 1";
+        const targets = document.getElementById("targets");
+        targets.replaceChildren();
+        positions.forEach(([x, y], index) => {
+          const number = index + 1;
+          const button = document.createElement("button");
+          button.className = "target";
+          button.textContent = number;
+          button.setAttribute("aria-label", `目标 ${number}`);
+          button.style.left = `${x}%`;
+          button.style.top = `${y}%`;
+          button.addEventListener("click", () => hit(number, button));
+          targets.append(button);
+        });
+        message("游戏进行中。请点击数字 1。");
+      }
+      function hit(number, button) {
+        if (!playing) return;
+        if (number !== next) {
+          mistakes++;
+          document.getElementById("mistakes").textContent = mistakes;
+          message(`顺序不正确，请点击数字 ${next}。`, true);
+          return;
+        }
+        button.disabled = true;
+        button.classList.add("hit");
+        next++;
+        document.getElementById("progress").textContent = `${next - 1} / 5`;
+        if (next > 5) {
+          playing = false;
+          document.getElementById("next-label").textContent = "已完成";
+          document.getElementById("overlay-title").textContent = "游戏胜利";
+          document.getElementById("overlay-description").textContent =
+            `已按顺序完成 5 个目标，失误 ${mistakes} 次。`;
+          document.getElementById("start").textContent = "再玩一次";
+          document.getElementById("overlay").hidden = false;
+          message("游戏胜利！全部 5 个目标已完成。");
+        } else {
+          document.getElementById("next-label").textContent =
+            `下一个目标 ${next}`;
+          message(`已完成 ${next - 1} 个目标。请点击数字 ${next}。`);
+        }
+      }
+      document.getElementById("start").addEventListener("click", startGame);
+      document.getElementById("restart").addEventListener("click", startGame);
+    </script>
+  </body>
+</html>

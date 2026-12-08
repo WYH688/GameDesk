@@ -1,0 +1,458 @@
+"""One serialized executor per desktop, with cancellable model decisions."""
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import threading
+import time
+import uuid
+from urllib.parse import urlsplit, urlunsplit
+
+from .desktop import DesktopClient
+from .memory import game_key
+from .planner import (
+    CONVERSATION_LIMIT, bounded_conversation, fetch_rules, planning_episode_content, planning_history,
+)
+from .schemas import Action, ConversationMessageCreate, Decision, RunBudget, SessionCreate, validate_batch
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class Entry:
+    data: dict
+    handle: dict | None = None
+    desktop: object = None
+    worker: threading.Thread | None = None
+    generation: int = 0
+    elapsed: float = 0
+    running_since: float | None = None
+    active_planner: object = field(default=None, repr=False)
+    actions_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class SessionManager:
+    def __init__(self, store, runtime, planner, *, desktop_factory=DesktopClient):
+        self.store, self.runtime, self.planner = store, runtime, planner
+        self.desktop_factory = desktop_factory
+        self.lock = threading.RLock()
+        self._entries = {}
+        for saved in store.sessions():
+            if not saved.get('memory_scope_initialized'):
+                # URL archives cannot establish which conversation owned a row.
+                # Mark even empty scopes once; events must never rebuild deleted rules.
+                saved['memory_scope_initialized'] = True
+                saved['memory_scope_notice'] = (
+                    '旧版按网址保存的记忆已保留归档，无法确认所属对话。请为本游戏重新添加规则；仅用于当前对话的游戏。'
+                    if store.has_legacy_memory(saved['game_id']) else ''
+                )
+            entry = Entry(saved, elapsed=float(saved.get('elapsed_seconds', 0)))
+            self._entries[saved['id']] = entry
+            self._restore(entry)
+
+    def _restore(self, entry):
+        previous_state = entry.data.get('state')
+        entry.data.update(state='stopped', viewer_url='', error='Desktop is unavailable; create a new session to continue.')
+        try:
+            handle = self.runtime.recover(entry.data['id']) if hasattr(self.runtime, 'recover') else None
+            if handle:
+                entry.handle = handle
+                if not handle.get('running', True):
+                    raise ValueError('Saved desktop is stopped. Delete this session and create a new desktop.')
+                entry.desktop = self.desktop_factory(handle)
+                entry.desktop.release_all()
+                state = previous_state if previous_state in ('ready', 'completed', 'stopped') else 'paused'
+                if state == 'paused':
+                    # Capture legacy run limits before the saved next-start budget can be edited.
+                    entry.data.setdefault('active_budget', dict(entry.data['budget']))
+                entry.data.update(state=state, viewer_url=handle['viewer_url'], error='')
+                self._event(entry, 'restored', {'state': state})
+        except Exception as exc:
+            entry.desktop = None
+            entry.data.update(state='error', error=str(exc)[:1000])
+            self._event(entry, 'restore_error', {'error': entry.data['error']})
+        self._save(entry)
+
+    def _entry(self, sid):
+        if sid not in self._entries:
+            raise KeyError('Session not found')
+        return self._entries[sid]
+
+    def _save(self, entry):
+        entry.data['updated_at'] = now()
+        entry.data['elapsed_seconds'] = round(self._elapsed(entry), 1)
+        self.store.save_session(entry.data)
+
+    @staticmethod
+    def _elapsed(entry):
+        return entry.elapsed + (time.monotonic() - entry.running_since if entry.running_since is not None else 0)
+
+    @staticmethod
+    def _finish_clock(entry):
+        if entry.running_since is not None:
+            entry.elapsed += time.monotonic() - entry.running_since
+            entry.running_since = None
+
+    def _event(self, entry, kind, payload):
+        self.store.event(entry.data['id'], kind, payload)
+
+    def _session_memories(self, sid, query='', limit=12):
+        memories = self.store.recall_session(sid, query, limit)
+        for memory in memories:
+            if memory['kind'] == 'episode':
+                memory['content'] = planning_episode_content(memory['content'])
+        return memories
+
+    def _assistant_message(self, entry, content, kind):
+        self.store.add_conversation_message(
+            entry.data['id'], 'assistant', content[:600], status='processed', metadata={'kind': kind},
+        )
+
+    def get(self, sid, details=True):
+        with self.lock:
+            e = self._entry(sid)
+            data = dict(e.data)
+            data['busy'] = bool(e.worker and e.worker.is_alive())
+            data['elapsed_seconds'] = round(self._elapsed(e), 1)
+        if details:
+            data['memories'] = self._session_memories(sid, limit=30)
+            data['events'] = self.store.events(sid, limit=80)
+        return data
+
+    def list(self):
+        with self.lock:
+            return [self.get(sid, False) for sid in reversed(self._entries)]
+
+    def is_busy(self, sid):
+        return self.get(sid, False)['busy']
+
+    def create(self, request: SessionCreate):
+        sid = uuid.uuid4().hex[:16]
+        data = dict(id=sid, game_id=game_key(request.url), name=request.name or urlsplit(request.url).hostname,
+                    url=request.url, goal=request.goal, state='creating', viewer_url='', error='', outcome='',
+                    steps=0, calls=0, budget=request.budget.model_dump(), created_at=now(), updated_at=now(),
+                    memory_scope_initialized=True, memory_scope_notice='')
+        e = Entry(data)
+        with self.lock:
+            self._entries[sid] = e
+            self._save(e)
+            if request.rules_text:
+                self.add_memory(sid, 'rules', request.rules_text, 'user')
+            e.worker = threading.Thread(target=self._provision, args=(e, request), daemon=True)
+            e.worker.start()
+        return self.get(sid)
+
+    @staticmethod
+    def desktop_url(url):
+        """Only loopback game URLs need the container's host gateway."""
+        parts = urlsplit(url)
+        if parts.hostname in ('127.0.0.1', 'localhost', '::1'):
+            authority = 'host.docker.internal' + (':' + str(parts.port) if parts.port else '')
+            return urlunsplit((parts.scheme, authority, parts.path, parts.query, parts.fragment))
+        return url
+
+    def _provision(self, e, request):
+        handle = None
+        try:
+            handle = self.runtime.create(e.data['id'])
+            desktop = self.desktop_factory(handle)
+            with self.lock:
+                if e.data['state'] != 'creating':
+                    self.runtime.destroy(handle)
+                    return
+                e.handle, e.desktop = handle, desktop
+            desktop.navigate(self.desktop_url(request.url))
+            for url in request.rules_urls:
+                try:
+                    self.add_memory(e.data['id'], 'rules', fetch_rules(url)[:20000], url)
+                    self._event(e, 'rules_read', {'source': url})
+                except Exception as exc:
+                    self._event(e, 'rules_error', {'source': url, 'error': str(exc)[:500]})
+            with self.lock:
+                e.data['viewer_url'] = handle['viewer_url']
+                if e.data['state'] == 'creating':
+                    e.data.update(state='ready')
+                    self._event(e, 'ready', {'url': request.url})
+                self._save(e)
+        except Exception as exc:
+            cleanup_error = None
+            if handle:
+                try:
+                    self.runtime.destroy(handle)
+                except Exception as destroy_error:
+                    cleanup_error = str(destroy_error)[:500]
+            with self.lock:
+                e.handle = handle if cleanup_error else None
+                e.desktop = None
+                e.data.update(state='error', viewer_url='', error=str(exc)[:1000])
+                self._event(e, 'error', {'error': e.data['error']})
+                if cleanup_error:
+                    self._event(e, 'cleanup_error', {'error': cleanup_error})
+                self._save(e)
+
+    def update_planner(self, planner):
+        with self.lock:
+            self.planner = planner
+
+    def messages(self, sid):
+        with self.lock:
+            self._entry(sid)
+            return self.store.conversation_messages(sid, limit=100)
+
+    def add_message(self, sid, content):
+        content = ConversationMessageCreate(content=content).content
+        with self.lock:
+            self._entry(sid)
+            return self.store.add_conversation_message(sid, 'user', content)
+
+    def add_memory(self, sid, kind, content, source='user'):
+        with self.lock:
+            e = self._entry(sid)
+            memory_id = self.store.add_session_memory(sid, kind, content, source)
+            if kind in ('rule', 'rules') and e.data.get('memory_scope_notice'):
+                e.data.update(memory_scope_notice='', memory_scope_initialized=True)
+                self._save(e)
+            return memory_id
+
+    def set_budget(self, sid, budget):
+        budget = RunBudget.model_validate(budget)
+        with self.lock:
+            e = self._entry(sid)
+            e.data['budget'] = budget.model_dump()
+            self._save(e)
+        return self.get(sid)
+
+    def start(self, sid, budget=None, *, continuing=False):
+        with self.lock:
+            e = self._entry(sid)
+            if e.worker and e.worker.is_alive():
+                raise ValueError('A worker is still finishing; wait before starting again')
+            if not e.desktop or e.data['state'] in ('creating', 'running'):
+                raise ValueError('Desktop is not ready')
+            if continuing and e.data['state'] not in ('paused', 'manual'):
+                raise ValueError('Only paused or manual sessions can resume')
+            # Pause/manual retain the same round. A recovered entry or one that
+            # has never run captures the current planner on its first Resume.
+            run_planner = e.active_planner if continuing and e.active_planner is not None else self.planner
+            if run_planner is None:
+                raise ValueError('Configure a model API key before starting')
+            if budget is not None:
+                e.data['budget'] = RunBudget.model_validate(budget).model_dump()
+            if not continuing or budget is not None or 'active_budget' not in e.data:
+                e.data['active_budget'] = dict(e.data['budget'])
+            run_budget = RunBudget.model_validate(e.data['active_budget'])
+            e.active_planner = run_planner
+            if not continuing:
+                e.data.update(steps=0, calls=0)
+                e.elapsed = 0
+            e.generation += 1
+            generation = e.generation
+            e.data.update(state='running', error='', outcome='')
+            self._save(e)
+            e.worker = threading.Thread(target=self._run, args=(e, generation, run_budget, run_planner), daemon=True)
+            e.worker.start()
+        return self.get(sid)
+
+    def resume(self, sid):
+        return self.start(sid, continuing=True)
+
+    def _current(self, e, generation):
+        return e.generation == generation and e.data['state'] == 'running'
+
+    def _run(self, e, generation, budget, planner):
+        started = time.monotonic()
+        with self.lock:
+            e.running_since = started
+        deadline = started + max(0, budget.max_seconds - e.elapsed)
+        outcome = ''
+        last = None
+        claimed = []
+        requeue_error = ''
+        try:
+            while True:
+                with self.lock:
+                    if not self._current(e, generation):
+                        return
+                    if e.data['steps'] >= budget.max_steps or e.data['calls'] >= budget.max_calls or time.monotonic() >= deadline:
+                        outcome = 'budget'
+                        break
+                with e.actions_lock:
+                    observation = e.desktop.observe()
+                with self.lock:
+                    if not self._current(e, generation):
+                        return
+                    if time.monotonic() >= deadline:
+                        outcome = 'budget'
+                        break
+                    e.data['calls'] += 1
+                    self._save(e)
+                    # Read recent context before claiming: a later arrival can only enter
+                    # this cycle through the atomic claim, never a follow-up history read.
+                    recent = self.store.conversation_messages(e.data['id'], limit=CONVERSATION_LIMIT)
+                    claimed = self.store.claim_pending_messages(e.data['id'])
+                    messages = bounded_conversation([
+                        *(message for message in recent if message['status'] == 'processed'), *claimed,
+                    ])
+                    included_ids = {message['id'] for message in messages}
+                    self.store.finish_messages(
+                        [message['id'] for message in claimed if message['id'] not in included_ids], 'queued',
+                    )
+                    claimed = [message for message in claimed if message['id'] in included_ids]
+                memories = self._session_memories(e.data['id'], e.data['goal'])
+                history = planning_history(self.store.events(e.data['id'], limit=8))
+                self._event(e, 'observation', {k: observation.get(k) for k in ('url', 'title', 'text')})
+                if callable(getattr(planner, 'decide_with_trace', None)):
+                    trace_session_id = e.data['id']
+
+                    def trace_started(model, endpoint, payload, screenshot_png):
+                        return self.store.add_model_trace(
+                            trace_session_id, model, endpoint, payload, screenshot_png,
+                        )
+
+                    def trace_finished(trace_id, status, http_status, response_body, error):
+                        self.store.finish_model_trace(
+                            trace_session_id, trace_id, status, http_status, response_body, error,
+                        )
+
+                    decision = planner.decide_with_trace(
+                        observation, e.data['goal'], memories, history, messages=messages,
+                        trace_started=trace_started, trace_finished=trace_finished,
+                    )
+                else:
+                    decision = planner.decide(observation, e.data['goal'], memories, history, messages=messages)
+                decision = Decision.model_validate(decision)
+                with e.actions_lock:
+                    with self.lock:
+                        if not self._current(e, generation):
+                            self._event(e, 'discarded', {'reason': 'Paused or stopped while model was pending'})
+                            return
+                        if time.monotonic() >= deadline:
+                            self._event(e, 'discarded', {'reason': 'Run time budget expired'})
+                            outcome = 'budget'
+                            break
+                        self._event(e, 'decision', decision.model_dump())
+                        # This validated decision has accepted its guidance. Consume it
+                        # before effects begin so a later pause cannot replay it.
+                        self.store.finish_messages([message['id'] for message in claimed], 'processed')
+                        claimed = []
+                        progress = decision.thought.strip() or f"Planning step {e.data['steps'] + 1}."
+                        self._assistant_message(e, progress, 'progress')
+                    # Pause invalidates generation first, then waits for this executor to release.
+                    if decision.actions:
+                        e.desktop.actions(decision.actions)
+                    if decision.rules:
+                        self.add_memory(e.data['id'], 'rules', decision.rules, observation.get('url', 'screen'))
+                    if decision.memory:
+                        self.store.add_session_memory(e.data['id'], 'strategy', decision.memory, 'model:session:' + e.data['id'])
+                    with self.lock:
+                        if not self._current(e, generation):
+                            self._event(e, 'discarded', {'reason': 'Paused or stopped while actions were pending'})
+                            return
+                        if time.monotonic() >= deadline:
+                            self._event(e, 'discarded', {'reason': 'Run time budget expired'})
+                            outcome = 'budget'
+                            break
+                        e.data['steps'] += 1
+                        self._save(e)
+                        last = decision
+                if decision.outcome != 'continue':
+                    outcome = decision.outcome
+                    break
+                if not decision.actions:
+                    time.sleep(0.15)
+            with self.lock:
+                if self._current(e, generation):
+                    summary = f"Goal: {e.data['goal']}. Result: {outcome}; steps={e.data['steps']}; calls={e.data['calls']}."
+                    self.store.add_session_episode(e.data['id'], e.data['game_id'], summary, outcome)
+                    e.data.update(state='completed', outcome=outcome)
+                    self._event(e, 'completed', {'outcome': outcome, 'summary': summary})
+                    result = 'Run budget reached.' if outcome == 'budget' else f'Run finished: {outcome}.'
+                    self._assistant_message(e, result + f" Steps: {e.data['steps']}; model calls: {e.data['calls']}.", 'result')
+                    self._save(e)
+        except Exception as exc:
+            requeue_error = 'The decision could not be completed. Guidance is queued for retry.'
+            with self.lock:
+                if self._current(e, generation):
+                    e.data.update(state='error', error=str(exc)[:1000], outcome='error')
+                    self._event(e, 'error', {'error': e.data['error']})
+                    self.store.add_session_episode(e.data['id'], e.data['game_id'], 'Run error: ' + e.data['error'], 'error')
+                    self._assistant_message(e, 'The run stopped because a decision could not be completed. Review the event log for details.', 'error')
+                    self._save(e)
+        finally:
+            try:
+                self.store.finish_messages([message['id'] for message in claimed], 'queued', error=requeue_error)
+            finally:
+                try:
+                    with self.lock:
+                        self._finish_clock(e)
+                        self._save(e)
+                finally:
+                    self._release(e)
+
+    def _release(self, e):
+        if e.desktop:
+            with e.actions_lock:
+                try:
+                    e.desktop.release_all()
+                except Exception as exc:
+                    self._event(e, 'release_error', {'error': str(exc)[:300]})
+
+    def _interrupt(self, sid, state):
+        with self.lock:
+            e = self._entry(sid)
+            if state in ('paused', 'manual') and not e.desktop:
+                raise ValueError('Desktop is not ready')
+            e.generation += 1
+            self._finish_clock(e)
+            e.data['state'] = state
+            self._event(e, state, {})
+            self._save(e)
+        self._release(e)
+        return self.get(sid)
+
+    def pause(self, sid):
+        return self._interrupt(sid, 'paused')
+
+    def manual(self, sid):
+        return self._interrupt(sid, 'manual')
+
+    def stop(self, sid):
+        return self._interrupt(sid, 'stopped')
+
+    def manual_actions(self, sid, actions):
+        actions = validate_batch([Action.model_validate(a) for a in actions])
+        with self.lock:
+            e = self._entry(sid)
+            if e.data['state'] != 'manual' or (e.worker and e.worker.is_alive()):
+                raise ValueError('Take manual control and wait for the pending worker to finish')
+        with e.actions_lock:
+            with self.lock:
+                if e.data['state'] != 'manual':
+                    raise ValueError('Manual control ended')
+            e.desktop.actions(actions)
+            self._event(e, 'manual_actions', [a.model_dump() for a in actions])
+        return self.get(sid)
+
+    def screenshot(self, sid):
+        with self.lock:
+            e = self._entry(sid)
+            if not e.desktop:
+                raise ValueError('Desktop is not ready')
+        return e.desktop.screenshot()
+
+    def delete(self, sid):
+        self.stop(sid)
+        with self.lock:
+            e = self._entry(sid)
+            if e.worker and e.worker.is_alive():
+                raise ValueError('Worker is finishing; delete again shortly')
+        if e.handle:
+            self.runtime.destroy(e.handle)
+        with self.lock:
+            self.store.delete_session(sid)
+            del self._entries[sid]
+
+    def shutdown(self):
+        # Retain desktops for viewing and recovery. Every worker is invalidated first.
+        for sid in list(self._entries):
+            self.stop(sid)
