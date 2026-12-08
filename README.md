@@ -43,6 +43,8 @@ docker build --tag virtual-game-agent:local .
 
 `json_mode` 默认为 `true`，会在请求中加入 `text.format.type="json_object"`。若服务商支持 Responses API，但拒绝这一输出格式参数，可在全局设置中关闭 JSON 输出格式，或保存 `"json_mode": false`。关闭后仅省略请求的 `text` 字段；提示仍要求 JSON，返回值仍必须通过本地 JSON、`Decision` 字段及动作批次校验，非法输出不会执行。GameDesk 不会收到 HTTP 400 后自动重试或切换格式；请根据服务商能力显式配置。
 
+决策约束通过 Responses `input` 中的 `developer` 消息发送，目标、页面文字、截图、记忆与对话作为 `user` 任务资料发送。这样兼容部分不能正确应用顶层 `instructions` 的网关；模型返回的 JSON 仍须经过上述本地校验。
+
 普通配置保存到 `config.json`，密钥通过独立的保存或清除操作管理；「保存密钥」同时用于首次写入和替换。密钥框不预填，API 不返回明文或加密密文；保存普通配置不会替换或清空密钥。`OPENAI_BASE_URL`、`OPENAI_MODEL` 覆盖的字段会显示来源并设为只读；有效密钥来自 `OPENAI_API_KEY` 环境变量时，密钥操作也锁定。
 
 `start.ps1` 按以下顺序取得密钥：调用方提供的 `OPENAI_API_KEY` → 本项目 `.secrets/api-key.dpapi` → 相邻 `../web-game-player/.secrets/api-key.dpapi` → 无密钥。仅在本项目密钥文件不存在、且本项目 `.secrets/api-key.disabled` 不存在时，才读取相邻项目的兼容路径。清除密钥会删除本项目密钥并写入该禁用标记，防止重启后旧密钥再次生效，不删除相邻项目文件。重新保存本项目密钥时，本项目文件优先于遗留标记，并尝试移除标记。
@@ -220,7 +222,7 @@ SQLite 按不可变的会话 ID 保存规则、用户笔记、模型策略与每
 .\.venv\Scripts\python.exe scripts\verify_waiting_ui.py
 ```
 
-本次完整回归为 327 passed，保留 1 条既有 Starlette/AnyIO 弃用警告，耗时 53.23 秒。等待及 JSON 格式设置界面夹具 31 项检查通过，页面错误和意外请求均为 0。真实 ModelPlanner 的文本及 PNG 图片请求在 `json_mode=false` 时均返回 HTTP 200，并通过本地决策校验；未执行游戏动作。完整证据及真实游戏运行的验证边界见 [运行验证记录](docs/validation.md)。
+本次完整回归为 343 passed，保留 1 条既有 Starlette/AnyIO 弃用警告，最新复核耗时 29.96 秒。等待及 JSON 格式设置界面夹具 31 项检查通过，页面错误和意外请求均为 0。使用全新数据库、8778 端口的隔离真实服务已验证 targets 游戏 3 步、3 次调用获胜，结束后空闲等待，新指令自动触发新一轮，停止后消息保持排队；临时会话已清理，生产原会话未变。完整证据及验证边界见 [运行验证记录](docs/validation.md)。
 
 `verify_waiting_ui.py` 自行启动临时本机静态服务并拦截全部 API，验证等待、发消息自动运行、再次等待、停止、显式开始、其他状态、草稿焦点、响应式布局及 `json_mode` 的设置持久化。它不需要应用服务或 Docker，不读写真实会话、数据库、配置或密钥，也不请求模型。
 

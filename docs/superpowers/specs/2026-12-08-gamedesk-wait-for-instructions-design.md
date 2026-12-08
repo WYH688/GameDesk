@@ -1,7 +1,7 @@
 # GameDesk completed-run instruction waiting design
 
 Date: 2026-12-08
-Status: Design approved in conversation; implementation and focused review complete. Final full regression, live verification, commit and upload pending.
+Status: Design approved; implementation, independent review, 343-test regression, isolated real-game acceptance and source upload complete. The original service was restarted with the final parser fix and its two idle sessions recovered successfully. Versioned source packaging follows these checks.
 
 ## Problem
 

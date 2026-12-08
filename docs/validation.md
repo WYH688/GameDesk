@@ -8,23 +8,31 @@
 
 | 验证 | 本阶段已观察结果 | 证据 |
 | --- | --- | --- |
-| 完整自动化回归 | 327 passed，1 条既有 Starlette/AnyIO DeprecationWarning，53.23 秒 | 本阶段最终全量命令输出 |
-| 连接恢复与脱敏 | planner 54 项通过；连接失败后恢复、三次耗尽、仅重试 ConnectError、TLS 原因及凭据脱敏均通过，包含 URL 单引号回归；manager 集成验证内部重试只计一次调用与轨迹 | `tests/test_planner.py`、`tests/test_manager.py` |
+| 完整自动化回归 | phase 提取修复后 343 passed，1 条既有 Starlette/AnyIO DeprecationWarning，最新文档复核 29.96 秒 | 本阶段最新全量命令输出；此前 327/53.23 秒、集成后 327/30.84 秒、developer 修复后 329/54.39 秒为阶段历史，不相加 |
+| 连接恢复、脱敏与响应契约 | planner 70 项包含于通过的全量；连接失败后恢复、三次耗尽、仅重试 ConnectError、TLS 原因及凭据脱敏、单引号 URL、developer 请求契约、最终 phase 选择、拒绝旁白及非法 final、无 phase/null 旧回复兼容均覆盖；manager 验证内部重试只计一次调用与轨迹 | `tests/test_planner.py`、`tests/test_manager.py`；developer 请求回归先 2 项失败再通过 |
 | 等待与格式设置界面 | 31 项浏览器检查通过，页面错误与意外请求均为 0；等待→发消息→运行→再次等待，Stop/Start/Pause/Resume/Manual、草稿焦点、轮询、390/820 像素布局及 `json_mode` 设置持久化通过 | `data/integration/waiting-ui-verified-report.json`、`waiting-ui-verified.png` |
 | 结束交接与关闭恢复 | manager 77 项通过；指令到达最后模型请求、桌面释放或首次观察期间均准确交接一次，停止阻止自动重启，正常关闭保留等待，恢复等待不调用模型，旧消息不循环触发 | `tests/test_manager.py` 与独立审查输出 |
 | 设置与 API | settings 与 server 合计 116 项通过；覆盖 `json_mode` 布尔校验、默认值、持久化及规划器参数传递 | `tests/test_settings.py`、`tests/test_server.py`；定向数量与全量有重叠，不相加 |
-| 语法与差异检查 | Node `--check` 和 `git diff --check` 通过，最终提交前仍需复核 | 本阶段命令输出 |
+| 语法与差异检查 | Node `--check` 和 `git diff --check` 通过 | 本阶段命令输出 |
 | 真实 TLS 路径 | 同 Python/httpx 路径无认证 `/v1/models` 连续三次返回预期 401，说明当时 TLS 能连到服务；此前曾复现 `UNEXPECTED_EOF_WHILE_READING` | 本阶段现场探测输出 |
 | 真实认证差分探测 | 模型列表返回 200，包含配置的 `gpt-6-astra`；最小 Responses 请求 200，完整 GameDesk 请求仅移除 `text` 字段后也为 200，而带 `json_object` 或 `json_schema` 输出格式均为 400 `upstream_error`，确认服务端输出格式参数兼容问题 | 本阶段现场探测输出、`data/integration/connectivity-probe.json` |
 | 完整真实 ModelPlanner | `json_mode=false` 时纯文本及带 PNG（55598 字节）的请求均 HTTP 200，轨迹 `success`、结果 `done`、动作数 0，均通过本地决策校验 | `data/integration/connectivity-probe.json`、`data/integration/connectivity-probe-vision.json` |
+| 真实 targets 初次验收 | 两次 HTTP 200 均输出普通中文，轨迹为 `invalid_json`，没有执行游戏动作；临时会话已删除，原两个会话未变 | `data/integration/waiting-live-first-failure-report.json` 保留首次失败与清理记录；本机证据文件由 Git 忽略 |
+| 决策约束传递差分 | 原顶层 `instructions` 和仅加强该字段、加入完整 JSON 样例都返回普通中文；保持模型、原提示、user 资料与 PNG，只把决策约束改为 `input` 首条 `developer` 消息并省略顶层 `instructions`，得到合法 JSON、`continue` 和一个 click | 本阶段现场差分探针输出；这是请求兼容证据，尚不代表游戏完成 |
+| developer 请求首次真实复核 | HTTP 200、响应状态 `completed`，同时包含 `commentary` 与 `final_answer` 两条消息；其中 `final_answer` 已是合法决策 JSON，旧解析器拼接两条消息导致 `invalid_json`，随后按 phase 提取修复 | 本阶段现场轨迹、`waiting-live-report-before-phase-fix.json`、`waiting-live-failed-traces-before-phase-fix.json` |
+| 隔离真实 targets 获胜 | 8778 端口、全新数据库、真实模型与 PNG 视觉输入；3 步、3 次调用，全部 HTTP 200/轨迹 `success`，页面可见胜利，最终 `waiting`、`busy=false`、`outcome=won`，无人工动作 | `data/integration/waiting-live-report.json`、`waiting-live-won.png`、`waiting-live-terminal-model.png` |
+| 胜利后空闲与指令交接 | 等待 3.16 秒、11 次采样无新增调用或活动；只提交重玩指令自动开启新预算，原目标不变、指令进入模型并标记 processed，一次 restart click、1 步/1 次调用，页面可见重开，预算结束回到 `waiting` | `waiting-live-report.json` 的 `waiting_idle`、`reset_guidance`、`second_round` 及 `waiting-live-restarted.png` |
+| 停止与现场清理 | Stop 后发消息保持 queued，3.21 秒、11 次采样无新增调用或活动；临时会话删除成功，隔离数据库原会话数为 0，生产既有会话未变；整轮 131.65 秒 | `waiting-live-report.json` 的 `stopped_idle`、`stopped_guidance`、`cleanup`、`environment` |
+| Git 发布与服务边界 | `4df88e7`、`ff34248`、phase 解析修复 `5a43fdb` 已推送 main；隔离游戏验收报告自身未重启生产进程。随后经用户授权，原 8777 服务正常重启加载 `5a43fdb`，与隔离验收分开记录 | 本阶段 Git 输出、`waiting-live-report.json` 的 `environment.production_restarted=false`、`production-activation-report.json` |
+| 原服务激活与数据恢复 | 8777 健康、模型配置、Docker 与镜像均正常；两个原会话恢复为 paused/busy=false，目标、预算、结果、步骤与调用数不变，消息、记忆及模型轨迹保留，1280×800 PNG 截图可读；新增模型调用和游戏动作均为 0 | `data/integration/production-activation-baseline.json`、`production-activation-report.json`；时间戳按同一 UTC 时刻比较 |
 
-为处理确认的格式兼容问题，新增默认开启的 `json_mode` 配置及全局设置开关。当前服务配置关闭后省略 `text` 请求字段，严格本地决策校验仍保持；没有加入 HTTP 400 自动重试。完整 ModelPlanner 的文本和图片探针已成功，游戏动作链路仍需原服务激活后验证。
+为处理确认的格式兼容问题，新增默认开启的 `json_mode` 配置及全局设置开关。当前本地配置为 `json_mode=false`，省略 `text` 请求字段；严格本地决策校验仍保持，没有加入 HTTP 400 自动重试。零动作探针成功后，真实游戏暴露了顶层 `instructions` 未正确生效的问题；修复把同一决策约束移入 `developer` 输入消息，仍使用 Responses API，不更换模型，也不对格式错误自动重试或回退。后续响应已在 `final_answer` 返回合法 JSON，旧解析器拼接不同 phase 文本导致失败；现在明确只取 assistant/final_answer，缺失或非法 final 仍拒绝，旧无 phase 回复继续兼容。最终真实验收在隔离服务通过，不把较早的失败或探针写成通关证据。
 
-自动化使用临时数据库、假桌面和 MockTransport；`verify_waiting_ui.py` 自建临时静态服务，所有 API 由夹具拦截，未知网络请求被阻止，不访问真实会话、密钥或模型。真实认证探针独立于自动化，使用现有配置和进程内密钥，不向真实会话发送动作。Docker Engine 28.4.0 已恢复，本阶段尚无新的真实游戏通关证据。Git 集成和上传、原运行环境激活及真实 targets 验证仍待执行，不能以零动作探针替代。
+自动化使用临时数据库、假桌面和 MockTransport；`verify_waiting_ui.py` 自建临时静态服务，所有 API 由夹具拦截，未知网络请求被阻止，不访问真实会话、密钥或模型。真实认证探针与隔离游戏验收独立于自动化，使用现有配置和进程内密钥，不向生产原会话发送动作。Docker Engine 28.4.0 可用；两个既有容器的失效 Xvfb/Chromium 锁已备份移开，临时驱动启动文件已还原，容器就绪。真实验收验证了本次 targets 示例及等待交接行为，不代表任意网页游戏都能通关；本机报告和截图由 Git 忽略，文档保留其路径与观察结果。
 
 ## 本阶段：切换至 OpenAI Responses API
 
-规划器改为请求 Responses API，使用 `instructions`、`input_text`、可选的 `input_image`、JSON 对象输出格式和 `max_output_tokens`。解析标准 `output_text` 简写字段，并兼容 `output` 消息中的文本内容项。主机根自动映射到标准 `/v1/responses`，误填结尾 `/v1/models` 时会规范化为 `/v1/responses`，自定义代理路径会保留。自动化只用 MockTransport，不调用真实模型，也不读取或修改生产密钥。
+当时规划器改为请求 Responses API，使用顶层 `instructions`、`input_text`、可选的 `input_image`、JSON 对象输出格式和 `max_output_tokens`；当前已改为 `developer` 输入消息，修复证据见前一节。解析标准 `output_text` 简写字段，并兼容 `output` 消息中的文本内容项。主机根自动映射到标准 `/v1/responses`，误填结尾 `/v1/models` 时会规范化为 `/v1/responses`，自定义代理路径会保留。自动化只用 MockTransport，不调用真实模型，也不读取或修改生产密钥。
 
 | 验证 | 本阶段结果 | 证据 |
 | --- | --- | --- |

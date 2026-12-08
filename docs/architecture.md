@@ -81,7 +81,9 @@ Agent 通过 HTTP 读取整张桌面截图并在同一桌面发送输入。noVNC
 
 决策字段 `thought` 保存简短评估，`rules` 保存新读到的玩法，`memory` 保存可复用经验，`outcome` 为 `continue`、`won`、`lost` 或 `done`，`actions` 为动作数组。
 
-模型调用使用 OpenAI Responses API：规划器向 `{base_url}/responses` 发送 `instructions` 和用户 `input`，页面上下文为 `input_text`，截图为 `input_image`。`json_mode` 默认开启，发送 `text.format.type=json_object`；配置关闭时省略整个 `text` 字段以兼容拒绝该参数的服务，仍要求输出 JSON 并执行相同的本地解析、`Decision` 和动作批次校验，不自动对 HTTP 400 重试或回退。它优先读取响应的 `output_text`，也兼容从 `output` 消息内容中提取 `output_text` 项。只填主机根时自动使用标准 `/v1/responses`；若地址误带结尾 `/v1/models`，会按 `/v1` 处理；其他自定义代理路径保留并追加 `/responses`。GameDesk 不会回退到 Chat Completions。
+模型调用使用 OpenAI Responses API：规划器向 `{base_url}/responses` 发送 `input`，首条 `developer` 消息承载决策约束，之后的 `user` 消息承载目标、观察、记忆和对话等任务资料；页面上下文为 `input_text`，截图为 `input_image`。不再使用顶层 `instructions`，以兼容不能正确应用该字段的网关。`json_mode` 默认开启，发送 `text.format.type=json_object`；配置关闭时省略整个 `text` 字段以兼容拒绝该参数的服务，仍要求输出 JSON 并执行相同的本地解析、`Decision` 和动作批次校验，不自动对 HTTP 400 重试或回退。只填主机根时自动使用标准 `/v1/responses`；若地址误带结尾 `/v1/models`，会按 `/v1` 处理；其他自定义代理路径保留并追加 `/responses`。GameDesk 不会回退到 Chat Completions。
+
+响应任一 `message` 的 `phase` 值不为 `null` 时，只提取 `role=assistant` 且 `phase=final_answer` 消息中的 `output_text` 内容项，不读取可能混合旁白的顶层 `output_text`，也不把 `commentary` 当作决策。缺少最终回复或最终回复不合法时照常报错，不回退执行旁白。所有消息均无 phase 或其值为 `null` 时保留既有兼容行为：优先读取顶层 `output_text`，否则从 `output` 消息内容中提取文本。
 
 连接建立阶段的 `httpx.ConnectError` 最多重试两次，间隔 0.25 秒和 0.75 秒，共最多三次尝试；它们共用一次决策、一次调用预算和一条轨迹。超时、HTTP 响应错误、JSON 解析及决策校验错误不自动重试。最终网络错误的轨迹保留最多 300 字符的安全异常类型与 TLS/socket 原因，移除配置密钥、Bearer/Basic 凭据及 URL 用户信息、查询参数和片段；会话仍只显示通用错误。
 
@@ -153,7 +155,7 @@ stateDiagram-v2
 
 管理器为规划器整理历史时过滤过去决策中的结构化 `rules`、`memory`、`thought`，过滤完成事件中的 `summary`，并过滤助手进度消息；完成消息不复制最后一次决策的经验或思路。检索每局经验时，旧格式的管理器摘要会裁剪成目标、结果、步骤和调用次数元数据，普通每局总结保持完整。规划提示将当前存储的会话记忆作为权威来源，说明旧历史和进度可能过时，不能据此恢复已编辑或删除的规则。完整原始事件与消息仍保留在数据库和界面；过滤只作用于规划上下文，不清除历史文字。
 
-页面、目标、规则和记忆以任务数据发送。系统提示约束游戏操作、JSON 输出和基于可见反馈的结果判断。执行层只接受结构化动作，模型接口提供的能力限定为观察、网页导航与桌面输入。
+页面、目标、规则和记忆以任务数据发送。`developer` 消息中的决策约束限定游戏操作、JSON 输出和基于可见反馈的结果判断。执行层只接受结构化动作，模型接口提供的能力限定为观察、网页导航与桌面输入。
 
 ## 记忆与数据模型
 
@@ -224,4 +226,6 @@ SQLite 使用 WAL，每次操作开启独立连接并在事务中提交，供控
 
 模型调用轨迹由临时 SQLite 和 MockTransport 测试验证完整请求与截图、响应先于解析保存、错误分类、凭据脱敏、跨会话拒绝和删除清理。`verify_model_traces_ui.py` 拦截所有 API 请求，检查活动事件共存、轨迹按时间排序、详情与截图延迟加载、切换会话时的过期响应保护、安全文字呈现及桌面/平板/手机布局，不读写真实会话、模型或密钥。当前完整测试与轨迹界面验证结果见 [运行验证记录](validation.md)。
 
-等待和交接测试使用假桌面、假规划器及临时 SQLite，覆盖正常结果、预算耗尽、指令触发新预算、结束与观察期间的竞态、停止阻止交接、正常关闭和恢复后等待空闲、旧指令不循环触发。连接重试使用 MockTransport，验证仅重试连接错误、次数和间隔、恢复后单次计费及诊断脱敏，包含 URL 中单引号的回归。`json_mode=false` 仍执行相同的 JSON 和决策校验。最终完整测试 327 项通过；`verify_waiting_ui.py` 自带临时静态服务并拦截全部 API，31 项检查验证等待、发消息、控制按钮、轮询草稿、手机/平板布局及 JSON 格式设置持久化，不依赖真实桌面或模型。文本及带 PNG 的真实 ModelPlanner 探针在关闭 JSON 输出格式后均返回 HTTP 200 和有效空动作完成决策；原服务激活和真实游戏验证单独记录。
+等待和交接测试使用假桌面、假规划器及临时 SQLite，覆盖正常结果、预算耗尽、指令触发新预算、结束与观察期间的竞态、停止阻止交接、正常关闭和恢复后等待空闲、旧指令不循环触发。连接重试使用 MockTransport，验证仅重试连接错误、次数和间隔、恢复后单次计费及诊断脱敏，包含 URL 中单引号的回归。`json_mode=false` 仍执行相同的 JSON 和决策校验。当前完整测试 343 项通过，其中 planner 70 项覆盖 developer 请求契约、最终 phase 选择及旧无 phase 回复兼容。`verify_waiting_ui.py` 自带临时静态服务并拦截全部 API，31 项检查验证等待、发消息、控制按钮、轮询草稿、手机/平板布局及 JSON 格式设置持久化，不依赖真实桌面或模型。
+
+真实请求先后暴露输出格式参数、顶层决策约束和混合响应 phase 三项兼容问题，分别通过显式 `json_mode=false`、developer 输入消息和最终回复提取修复，严格本地校验始终保留。最新隔离真实服务使用全新数据库及 8778 端口，targets 3 步、3 次调用获胜；等待期间无新活动，新指令自动开始新预算并重玩，停止后消息保持排队。临时会话已清理，生产原会话未变。该现场结果与失败轨迹、零动作探针分开记录，详见 [运行验证记录](validation.md)。
