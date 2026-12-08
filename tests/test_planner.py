@@ -181,6 +181,77 @@ def test_model_extracts_output_text_from_output_items_when_convenience_field_is_
     assert result.outcome == 'done'
 
 
+@pytest.mark.parametrize('convenience', [None, 'aggregate', 'commentary'])
+def test_model_uses_final_answer_without_executing_commentary_decisions(convenience):
+    commentary = '{"outcome":"continue","actions":[{"type":"click","x":999,"y":999}]}'
+    final = '{"outcome":"continue","actions":[{"type":"click","x":640,"y":354}]}'
+    body = responses_body(commentary, include_output_text=False)
+    body['output'][0]['phase'] = 'commentary'
+    body['output'].append({
+        'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+        'content': [{'type': 'output_text', 'text': final[:40]},
+                    {'type': 'output_text', 'text': final[40:]}],
+    })
+    if convenience is not None:
+        body['output_text'] = commentary + final if convenience == 'aggregate' else commentary
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
+
+    result = ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+        {'text': ''}, 'win', [], [],
+    )
+
+    assert len(result.actions) == 1
+    assert (result.actions[0].x, result.actions[0].y) == (640, 354)
+
+
+@pytest.mark.parametrize('final', [None, 'not JSON', 'prefix {"outcome":"done"}',
+                                   '{"actions":[{"type":"shell"}]}'])
+def test_model_never_falls_back_to_commentary_when_final_is_missing_or_invalid(final):
+    body = responses_body('{"outcome":"done","actions":[]}')
+    body['output'][0]['phase'] = 'commentary'
+    if final is not None:
+        body['output'].append({
+            'type': 'message', 'role': 'assistant', 'phase': 'final_answer',
+            'content': [{'type': 'output_text', 'text': final}],
+        })
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
+
+    with pytest.raises(PlannerError):
+        ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+            {'text': ''}, 'win', [], [],
+        )
+
+
+@pytest.mark.parametrize('body', [
+    {'output_text': '{"outcome":"done"}'},
+    responses_body('{"outcome":"done"}', include_output_text=False),
+    {'output': [{'type': 'message',
+                 'content': [{'type': 'output_text', 'text': '{"outcome":"done"}'}]}]},
+    {'output': [{'type': 'message', 'role': 'assistant', 'phase': None,
+                 'content': [{'type': 'output_text', 'text': '{"outcome":"done"}'}]}]},
+])
+def test_model_keeps_legacy_unphased_responses_compatible(body):
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
+
+    result = ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+        {'text': ''}, 'win', [], [],
+    )
+
+    assert result.outcome == 'done'
+
+
+@pytest.mark.parametrize('role', ['user', 'developer', None])
+def test_model_rejects_final_answer_from_non_assistant_messages(role):
+    body = responses_body('{"outcome":"done"}')
+    body['output'][0].update(phase='final_answer', role=role)
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=body)))
+
+    with pytest.raises(PlannerError):
+        ModelPlanner('https://model.example/v1', 'model', 'secret', client=client).decide(
+            {'text': ''}, 'win', [], [],
+        )
+
+
 def test_rules_reader_extracts_text_and_caps_response():
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, headers={'content-type': 'text/html'}, text='<html><script>ignore()</script><h1>Rules</h1><p>Click blue targets.</p></html>')))
     text = fetch_rules('https://example.com/help', client=client)

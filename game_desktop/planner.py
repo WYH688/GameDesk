@@ -122,16 +122,24 @@ def _responses_output_text(data):
     """Extract assistant decision text from a Responses API result."""
     if not isinstance(data, dict):
         raise TypeError('Response must be an object')
-    output_text = data.get('output_text')
-    if isinstance(output_text, str):
-        return output_text
     output = data.get('output')
-    if not isinstance(output, list):
-        raise KeyError('output')
+    messages = [
+        item for item in output
+        if isinstance(item, dict) and item.get('type') == 'message'
+    ] if isinstance(output, list) else []
+    if any(item.get('phase') is not None for item in messages):
+        # A convenience output_text may aggregate commentary and final text.
+        # Once phases are explicit, only an assistant final can be a decision.
+        messages = [item for item in messages
+                    if item.get('role') == 'assistant' and item.get('phase') == 'final_answer']
+    else:
+        output_text = data.get('output_text')
+        if isinstance(output_text, str):
+            return output_text
+        if not isinstance(output, list):
+            raise KeyError('output')
     parts = []
-    for item in output:
-        if not isinstance(item, dict) or item.get('type') != 'message':
-            continue
+    for item in messages:
         content = item.get('content')
         if not isinstance(content, list):
             continue
