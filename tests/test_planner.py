@@ -51,9 +51,9 @@ def test_model_receives_visual_observation_and_previous_memories():
     planner = ModelPlanner('https://model.example/v1', 'vision-model', 'secret', client=client)
     result = planner.decide({'png_base64': 'YWJj', 'text': 'Game help', 'width': 1280, 'height': 800}, 'win', [{'kind': 'rules', 'content': 'arrows move', 'source': 'page'}], [])
     assert result.actions[0].key == 'left'
-    assert requests[0]['input'][0]['content'][1]['image_url'].startswith('data:image/png;base64,')
-    assert 'arrows move' in requests[0]['input'][0]['content'][0]['text']
-    assert requests[0]['instructions']
+    assert requests[0]['input'][1]['content'][1]['image_url'].startswith('data:image/png;base64,')
+    assert 'arrows move' in requests[0]['input'][1]['content'][0]['text']
+    assert requests[0]['input'][0]['content'][0]['text']
     assert requests[0]['text']['format']['type'] == 'json_object'
     assert requests[0]['max_output_tokens'] == 2048
     assert 'messages' not in requests[0] and 'response_format' not in requests[0]
@@ -76,8 +76,31 @@ def test_json_mode_can_be_disabled_for_responses_provider_compatibility():
     assert result.outcome == 'done'
     assert len(requests) == 1
     assert 'text' not in requests[0]
-    assert requests[0]['instructions']
-    assert requests[0]['input'][0]['content'][1]['type'] == 'input_image'
+    assert requests[0]['input'][0]['content'][0]['text']
+    assert requests[0]['input'][1]['content'][1]['type'] == 'input_image'
+
+
+@pytest.mark.parametrize('json_mode', [True, False])
+def test_decision_contract_reaches_providers_that_ignore_top_level_instructions(json_mode):
+    requests = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        contract = next((item for item in payload['input'] if item['role'] == 'developer'), None)
+        text = 'I cannot operate the page without tools.'
+        if contract and 'Return exactly one JSON object' in contract['content'][0]['text']:
+            text = '{"outcome":"continue","actions":[{"type":"click","x":642,"y":354}]}'
+        return httpx.Response(200, json=responses_body(text))
+
+    planner = ModelPlanner('https://model.example/v1', 'model', 'secret', json_mode=json_mode,
+                           client=httpx.Client(transport=httpx.MockTransport(handle)))
+    decision = planner.decide({'text': 'Start game'}, 'Play', [], [])
+
+    assert decision.actions[0].type == 'click'
+    assert len(requests) == 1
+    assert [item['role'] for item in requests[0]['input']] == ['developer', 'user']
+    assert 'instructions' not in requests[0]
 
 
 @pytest.mark.parametrize('content', ['not JSON', '{"actions":[{"type":"shell"}]}',
@@ -178,13 +201,13 @@ def test_model_receives_bounded_session_conversation_as_task_data():
 
     planner.decide({'text': ''}, 'win', [], [], messages=messages)
 
-    context = json.loads(requests[0]['input'][0]['content'][0]['text'])
+    context = json.loads(requests[0]['input'][1]['content'][0]['text'])
     assert len(context['conversation']) == 20
     assert sum(len(row['content']) for row in context['conversation']) <= 24000
     assert context['conversation'][-1] == guidance
     assert context['conversation'][0]['content'] == 'Old update 11'
-    assert len(requests[0]['input']) == 1
-    assert 'conversation' in requests[0]['instructions'].lower()
+    assert len(requests[0]['input']) == 2
+    assert 'conversation' in requests[0]['input'][0]['content'][0]['text'].lower()
 
 
 def test_model_history_omits_past_stored_knowledge_and_keeps_activity_context():
@@ -209,8 +232,8 @@ def test_model_history_omits_past_stored_knowledge_and_keeps_activity_context():
     planner.decide({'text': ''}, 'win', [{'kind': 'rules', 'content': 'Current rule'}], [decision, completed],
                    messages=[progress, result, user])
 
-    system = requests[0]['instructions'].lower()
-    context = json.loads(requests[0]['input'][0]['content'][0]['text'])
+    system = requests[0]['input'][0]['content'][0]['text'].lower()
+    context = json.loads(requests[0]['input'][1]['content'][0]['text'])
     assert context['recent_history'][0] == {
         **decision, 'payload': {key: value for key, value in decision['payload'].items()
                                 if key not in ('rules', 'memory', 'thought')},
@@ -284,22 +307,22 @@ def test_model_trace_success_persists_request_screenshot_and_exact_response(tmp_
     assert trace['response_body'] == response_body
     assert trace['screenshot_png'] == screenshot
     assert requests[0].url.path == '/v1/responses'
-    assert requests[0].read() and json.loads(requests[0].content)['input'][0]['content'][1]['image_url'].endswith(
+    assert requests[0].read() and json.loads(requests[0].content)['input'][1]['content'][1]['image_url'].endswith(
         base64.b64encode(screenshot).decode('ascii')
     )
     assert trace['request_json']['model'] == 'vision-model'
-    assert trace['request_json']['input'][0]['content'][1]['image_url'] == '[image data stored separately]'
+    assert trace['request_json']['input'][1]['content'][1]['image_url'] == '[image data stored separately]'
     posted_payload = json.loads(requests[0].content)
     saved_request = trace['request_json']
     expected_request = json.loads(json.dumps(posted_payload))
-    expected_request['input'][0]['content'][1]['image_url'] = '[image data stored separately]'
+    expected_request['input'][1]['content'][1]['image_url'] = '[image data stored separately]'
     assert saved_request == expected_request
     assert trace['endpoint'] == 'https://model.example/v1/responses'
-    assert saved_request['instructions']
+    assert saved_request['input'][0]['content'][0]['text']
     assert saved_request['text']['format']['type'] == 'json_object'
     assert saved_request['max_output_tokens'] == 2048
-    assert saved_request['input'][0]['content'][0]['type'] == 'input_text'
-    assert saved_request['input'][0]['content'][1]['type'] == 'input_image'
+    assert saved_request['input'][1]['content'][0]['type'] == 'input_text'
+    assert saved_request['input'][1]['content'][1]['type'] == 'input_image'
     assert 'messages' not in saved_request and 'response_format' not in saved_request
     assert 'api-key-secret' not in repr(trace)
     assert 'Authorization' not in repr(trace)

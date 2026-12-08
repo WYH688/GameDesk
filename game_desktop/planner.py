@@ -234,8 +234,12 @@ class ModelPlanner:
             content.append({'type': 'input_image', 'image_url': 'data:image/png;base64,' + observation['png_base64']})
         payload = {
             'model': self.model,
-            'instructions': SYSTEM_PROMPT,
-            'input': [{'role': 'user', 'content': content}],
+            # Some Responses gateways echo top-level instructions without
+            # applying them. An explicit developer message retains the contract.
+            'input': [
+                {'role': 'developer', 'content': [{'type': 'input_text', 'text': SYSTEM_PROMPT}]},
+                {'role': 'user', 'content': content},
+            ],
             'max_output_tokens': 2048,
         }
         if self.json_mode:
