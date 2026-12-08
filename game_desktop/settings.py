@@ -17,6 +17,7 @@ _DEFAULTS = {
     'base_url': 'https://api.openai.com/v1',
     'model': 'gpt-4.1',
     'vision': True,
+    'json_mode': True,
     'request_timeout': 45,
     'default_budget': RunBudget().model_dump(),
 }
@@ -77,7 +78,7 @@ def _validate_field(field, value):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError()
             return value.strip()
-        if field == 'vision':
+        if field in ('vision', 'json_mode'):
             if not isinstance(value, bool):
                 raise ValueError()
             return value

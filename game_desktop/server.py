@@ -56,7 +56,7 @@ def planner_from_settings(settings):
     config = settings.runtime_config()
     return ModelPlanner(
         base_url=config['base_url'], model=config['model'], api_key=config['api_key'],
-        timeout=config['request_timeout'], vision=config['vision'],
+        timeout=config['request_timeout'], vision=config['vision'], json_mode=config['json_mode'],
     ) if config['api_key'] else None
 
 

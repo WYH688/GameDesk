@@ -1,6 +1,26 @@
 # Game Desk 运行验证
 
-验证时间：2026-12-06 至 2026-12-07。环境为 Windows 主机、Docker Desktop Linux 引擎与 Chrome。下列真实游戏结果来自对话工作台改造之前、使用已配置的 OpenAI 兼容视觉模型的运行；后续工作台、设置、对话记忆隔离与模型轨迹回归均不新增模型调用。容器通过 loopback 映射，仅使用独立 Xvfb 输入；既有隔离验证中宿主指针位置在验证前后相同。
+验证时间：2026-12-06 至 2026-12-08。环境为 Windows 主机、Docker Desktop Linux 引擎与 Chrome。下列历史真实游戏结果来自对话工作台改造之前；各阶段结果单独列出，不累加测试数，也不把旧通关结果作为新改动的现场验证。容器通过 loopback 映射，仅使用独立 Xvfb 输入；既有隔离验证中宿主指针位置在验证前后相同。
+
+## 本阶段：结束后等待指令与连接恢复
+
+改动在独立工作树、`codex/gamedesk-waiting-connectivity` 分支验证。正常游戏结果或预算耗尽进入 `waiting`，保留结果、完成事件和总结；等待期间无模型调用。新消息开启新预算、保留原目标，工作线程先释放输入再交接。消息 ID 边界防止超时或上下文溢出的旧消息反复重开预算。`ConnectError` 最多三次连接尝试，间隔 0.25/0.75 秒，保持一次决策、一条轨迹和一次调用预算；其他错误不自动重试。
+
+| 验证 | 本阶段已观察结果 | 证据 |
+| --- | --- | --- |
+| 完整自动化回归 | 327 passed，1 条既有 Starlette/AnyIO DeprecationWarning，53.23 秒 | 本阶段最终全量命令输出 |
+| 连接恢复与脱敏 | planner 54 项通过；连接失败后恢复、三次耗尽、仅重试 ConnectError、TLS 原因及凭据脱敏均通过，包含 URL 单引号回归；manager 集成验证内部重试只计一次调用与轨迹 | `tests/test_planner.py`、`tests/test_manager.py` |
+| 等待与格式设置界面 | 31 项浏览器检查通过，页面错误与意外请求均为 0；等待→发消息→运行→再次等待，Stop/Start/Pause/Resume/Manual、草稿焦点、轮询、390/820 像素布局及 `json_mode` 设置持久化通过 | `data/integration/waiting-ui-verified-report.json`、`waiting-ui-verified.png` |
+| 结束交接与关闭恢复 | manager 77 项通过；指令到达最后模型请求、桌面释放或首次观察期间均准确交接一次，停止阻止自动重启，正常关闭保留等待，恢复等待不调用模型，旧消息不循环触发 | `tests/test_manager.py` 与独立审查输出 |
+| 设置与 API | settings 与 server 合计 116 项通过；覆盖 `json_mode` 布尔校验、默认值、持久化及规划器参数传递 | `tests/test_settings.py`、`tests/test_server.py`；定向数量与全量有重叠，不相加 |
+| 语法与差异检查 | Node `--check` 和 `git diff --check` 通过，最终提交前仍需复核 | 本阶段命令输出 |
+| 真实 TLS 路径 | 同 Python/httpx 路径无认证 `/v1/models` 连续三次返回预期 401，说明当时 TLS 能连到服务；此前曾复现 `UNEXPECTED_EOF_WHILE_READING` | 本阶段现场探测输出 |
+| 真实认证差分探测 | 模型列表返回 200，包含配置的 `gpt-6-astra`；最小 Responses 请求 200，完整 GameDesk 请求仅移除 `text` 字段后也为 200，而带 `json_object` 或 `json_schema` 输出格式均为 400 `upstream_error`，确认服务端输出格式参数兼容问题 | 本阶段现场探测输出、`data/integration/connectivity-probe.json` |
+| 完整真实 ModelPlanner | `json_mode=false` 时纯文本及带 PNG（55598 字节）的请求均 HTTP 200，轨迹 `success`、结果 `done`、动作数 0，均通过本地决策校验 | `data/integration/connectivity-probe.json`、`data/integration/connectivity-probe-vision.json` |
+
+为处理确认的格式兼容问题，新增默认开启的 `json_mode` 配置及全局设置开关。当前服务配置关闭后省略 `text` 请求字段，严格本地决策校验仍保持；没有加入 HTTP 400 自动重试。完整 ModelPlanner 的文本和图片探针已成功，游戏动作链路仍需原服务激活后验证。
+
+自动化使用临时数据库、假桌面和 MockTransport；`verify_waiting_ui.py` 自建临时静态服务，所有 API 由夹具拦截，未知网络请求被阻止，不访问真实会话、密钥或模型。真实认证探针独立于自动化，使用现有配置和进程内密钥，不向真实会话发送动作。Docker Engine 28.4.0 已恢复，本阶段尚无新的真实游戏通关证据。Git 集成和上传、原运行环境激活及真实 targets 验证仍待执行，不能以零动作探针替代。
 
 ## 本阶段：切换至 OpenAI Responses API
 
@@ -118,6 +138,7 @@
 .\.venv\Scripts\python.exe scripts\verify_title_ui.py
 .\.venv\Scripts\python.exe scripts\verify_rules_scope_ui.py
 .\.venv\Scripts\python.exe scripts\verify_conversation_scope_live.py
+.\.venv\Scripts\python.exe scripts\verify_waiting_ui.py
 ```
 
 `verify_live.py provision` 会创建两个新会话；`start` 会向模型发送请求；`status` 保存当前画面及结果。工作台、设置与本次对话记忆隔离阶段均未运行新的模型 `start`。
@@ -134,6 +155,7 @@
 | `verify_title_ui.py` | 依赖可加载前端文件的本机服务、Python Playwright 与 Chrome；全部 API 响应被夹具拦截，不请求真实会话、模型、设置或记忆，不需要 Docker；默认输出 `title-ui-verified-report.json` |
 | `verify_rules_scope_ui.py` | 依赖可加载前端文件的本机服务、Python Playwright 与 Chrome；全部 `/api/**` 响应被夹具拦截，验证同 URL 对话的规则隔离、增改删、失败及延迟保存、草稿切换、安全文字与轮询；不读写真实会话、模型、配置或记忆，不需要 Docker |
 | `verify_conversation_scope_live.py` | 依赖已启动的本机控制台、Docker 与原有会话；核对健康、会话和旧归档指纹，临时新增、编辑、删除笔记并在清理后比对存储，验证外部会话 404、旧接口 410 与写令牌；不创建桌面、不修改配置或凭据，也不调用模型 |
+| `verify_waiting_ui.py` | 自建临时本机静态服务；依赖 Python Playwright 与 Chrome，全部 API 拦截且阻止未知网络请求；不依赖应用服务、Docker、真实会话、配置、密钥或模型 |
 
 ## 范围
 

@@ -59,6 +59,43 @@ def test_model_receives_visual_observation_and_previous_memories():
     assert 'messages' not in requests[0] and 'response_format' not in requests[0]
 
 
+def test_json_mode_can_be_disabled_for_responses_provider_compatibility():
+    requests = []
+
+    def handle(request):
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if 'text' in payload:
+            return httpx.Response(400, json={'error': {'type': 'upstream_error'}})
+        return httpx.Response(200, json=responses_body('{"outcome":"done","actions":[]}'))
+
+    planner = ModelPlanner('https://model.example/v1', 'model', 'secret', json_mode=False,
+                           client=httpx.Client(transport=httpx.MockTransport(handle)))
+    result = planner.decide({'text': 'visible board', 'png_base64': 'YWJj'}, 'win', [], [])
+
+    assert result.outcome == 'done'
+    assert len(requests) == 1
+    assert 'text' not in requests[0]
+    assert requests[0]['instructions']
+    assert requests[0]['input'][0]['content'][1]['type'] == 'input_image'
+
+
+@pytest.mark.parametrize('content', ['not JSON', '{"actions":[{"type":"shell"}]}',
+                                  '{"actions":[{"type":"hold","key":"up","duration_ms":9000}]}'])
+def test_disabling_json_mode_still_rejects_invalid_or_unsafe_decisions(content):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=responses_body(content))
+
+    planner = ModelPlanner('https://model.example/v1', 'model', 'secret', json_mode=False,
+                           client=httpx.Client(transport=httpx.MockTransport(handle)))
+    with pytest.raises(PlannerError, match='invalid game decision'):
+        planner.decide({'text': ''}, 'win', [], [])
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize('content', ['not JSON', '{"actions":[{"type":"shell"}]}', '{"actions":[{"type":"hold","key":"up","duration_ms":9000}]}'])
 def test_invalid_model_output_fails_explicitly(content):
     client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=responses_body(content))))
@@ -337,7 +374,8 @@ def test_model_trace_redacts_configured_key_and_authorization_headers_from_each_
     assert 'status=denied' in trace['response_body']
 
 
-def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path):
+def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setattr('time.sleep', lambda delay: None)
     store = MemoryStore(tmp_path/'errors.db')
     cases = [
         ('http_error', httpx.Response(429, text='rate limit payload'), 'HTTP 429'),
@@ -372,3 +410,193 @@ def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path):
         else:
             assert trace['http_status'] is None and trace['response_body'] == ''
             assert 'api-key-secret' not in trace['error'] and 'Bearer' not in trace['error']
+
+
+@pytest.mark.parametrize('failed_connections', [1, 2])
+def test_connect_error_retries_until_model_response_succeeds(monkeypatch, failed_connections):
+    requests = []
+    sleeps = []
+    started = []
+    finished = []
+    monkeypatch.setattr('time.sleep', sleeps.append)
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) <= failed_connections:
+            raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]', request=request)
+        return httpx.Response(200, json=responses_body('{"outcome":"done"}'))
+
+    def trace_started(*args):
+        started.append(args)
+        return 'single-decision'
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    result = planner.decide_with_trace(
+        {'text': ''}, 'win', [], [], trace_started=trace_started,
+        trace_finished=lambda *args: finished.append(args),
+    )
+
+    assert result.outcome == 'done'
+    assert len(requests) == failed_connections + 1
+    assert sleeps == [0.25, 0.75][:failed_connections]
+    assert len(started) == 1
+    assert [row[0] for row in finished] == ['single-decision', 'single-decision']
+    assert [row[1] for row in finished] == ['response_received', 'success']
+    assert all(row[2] == 200 for row in finished)
+    assert all(request.content == requests[0].content for request in requests)
+
+
+def test_connect_error_stops_after_three_attempts_for_one_decision(monkeypatch):
+    requests = []
+    sleeps = []
+    started = []
+    finished = []
+    monkeypatch.setattr('time.sleep', sleeps.append)
+
+    def handle(request):
+        requests.append(request)
+        raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]', request=request)
+
+    def trace_started(*args):
+        started.append(args)
+        return 'single-decision'
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError, match=r'^Model API request failed \(ConnectError\)$'):
+        planner.decide_with_trace(
+            {'text': ''}, 'win', [], [], trace_started=trace_started,
+            trace_finished=lambda *args: finished.append(args),
+        )
+
+    assert len(requests) == 3
+    assert sleeps == [0.25, 0.75]
+    assert len(started) == len(finished) == 1
+    assert finished[0][0:4] == ('single-decision', 'network_error', None, '')
+
+
+@pytest.mark.parametrize('failure', [
+    httpx.ReadError('read failed'),
+    httpx.WriteError('write failed'),
+    httpx.RemoteProtocolError('connection closed after send'),
+    httpx.ConnectTimeout('connect timed out'),
+    httpx.ReadTimeout('read timed out'),
+    httpx.WriteTimeout('write timed out'),
+    httpx.PoolTimeout('pool timed out'),
+    httpx.Response(302, text='redirect'),
+    httpx.Response(401, text='denied'),
+    httpx.Response(429, text='rate limit'),
+    httpx.Response(500, text='server error'),
+    httpx.Response(200, text='not JSON'),
+    httpx.Response(200, json={}),
+    httpx.Response(200, json=responses_body('not a JSON decision')),
+    httpx.Response(200, json=responses_body('{"actions":[{"type":"shell"}]}')),
+], ids=[
+    'read-error', 'write-error', 'protocol-error', 'connect-timeout', 'read-timeout',
+    'write-timeout', 'pool-timeout', 'redirect', 'unauthorized', 'rate-limit', 'server-error',
+    'invalid-json', 'missing-decision', 'invalid-decision-json', 'invalid-decision',
+])
+def test_model_does_not_retry_failures_after_connection_establishment(monkeypatch, failure):
+    requests = []
+    sleeps = []
+    monkeypatch.setattr('time.sleep', sleeps.append)
+
+    def handle(request):
+        requests.append(request)
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError):
+        planner.decide({'text': ''}, 'win', [], [])
+
+    assert len(requests) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize('failure_type', [httpx.ConnectError, httpx.ReadError])
+@pytest.mark.parametrize('secret', ['transport-synthetic-api-key', 'transport  synthetic key'])
+def test_model_trace_transport_error_keeps_detail_without_secrets(monkeypatch, failure_type, secret):
+    bearer = 'transport-synthetic-bearer'
+    basic = 'dHJhbnNwb3J0LXN5bnRoZXRpYy1jcmVkZW50aWFs'
+    message = (
+        '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol; '
+        f'configured={secret}; Authorization: Bearer {bearer}; basic {basic}; '
+        'https://synthetic-user:synthetic-password@model.example/v1/responses'
+        '?token=synthetic-query&trace=synthetic-query-two#synthetic-fragment '
+        'https://other.example/path#second-fragment; ' + 'x' * 500
+    )
+    finished = []
+    monkeypatch.setattr('time.sleep', lambda delay: None)
+
+    def handle(request):
+        raise failure_type(message, request=request)
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', secret,
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace(
+            {'text': ''}, 'win', [], [], trace_started=lambda *args: 'single-decision',
+            trace_finished=lambda *args: finished.append(args),
+        )
+
+    assert str(raised.value) == f'Model API request failed ({failure_type.__name__})'
+    assert len(finished) == 1
+    assert finished[0][0:4] == ('single-decision', 'network_error', None, '')
+    diagnostic = finished[0][4]
+    assert 'Network request failed' in diagnostic
+    assert failure_type.__name__ in diagnostic
+    assert '[SSL: UNEXPECTED_EOF_WHILE_READING]' in diagnostic
+    assert 'EOF occurred in violation of protocol' in diagnostic
+    assert 'https://model.example/v1/responses' in diagnostic
+    assert 'https://other.example/path' in diagnostic
+    assert len(diagnostic) <= 300
+    for private_value in (
+        secret, ' '.join(secret.split()), bearer, basic, 'Bearer', 'basic',
+        'synthetic-user', 'synthetic-password',
+        'token=', 'synthetic-query', 'trace=', 'synthetic-query-two', 'synthetic-fragment',
+        'second-fragment', '?', '#',
+    ):
+        assert private_value not in diagnostic
+
+
+@pytest.mark.parametrize('url', [
+    "https://synthetic-user:synthetic-pa'ssword@model.example/v1/responses"
+    '?token=synthetic-query#synthetic-fragment',
+    "https://model.example/v1/responses?token=synthetic-query'private-tail#synthetic-fragment",
+])
+@pytest.mark.parametrize(('opening', 'closing'), [('', ''), ("'", "':")])
+def test_model_trace_transport_error_redacts_apostrophes_inside_urls(tmp_path, url, opening, closing):
+    store = MemoryStore(tmp_path / 'apostrophe-errors.db')
+    message = f'Connection to {opening}{url}{closing} failed: [SSL: UNEXPECTED_EOF_WHILE_READING]'
+
+    def handle(request):
+        raise httpx.ReadError(message, request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        planner = ModelPlanner('https://model.example/v1', 'model', 'synthetic-key', client=client)
+        with pytest.raises(PlannerError, match=r'^Model API request failed \(ReadError\)$'):
+            planner.decide_with_trace(
+                {'text': ''}, 'win', [], [],
+                trace_started=lambda *args: store.add_model_trace('s', *args),
+                trace_finished=lambda *args: store.finish_model_trace('s', *args),
+            )
+
+    trace = store.list_model_traces('s')[0]
+    assert trace['status'] == 'network_error'
+    assert (f'Connection to {opening}https://model.example/v1/responses{closing} '
+            'failed: [SSL: UNEXPECTED_EOF_WHILE_READING]') in trace['error']
+    for private_value in ('synthetic-user', "synthetic-pa'ssword", 'synthetic-query',
+                          'private-tail', 'synthetic-fragment', '?token=', '#'):
+        assert private_value not in trace['error']

@@ -145,8 +145,9 @@ def test_console_exposes_global_settings(tmp_path):
     by_id = elements.by_id
     assert by_id['settings-dialog'][1]['aria-labelledby'] == 'settings-title'
     assert by_id['settings-form'][0] == 'form'
-    for field in ('base-url', 'model', 'vision', 'timeout'):
+    for field in ('base-url', 'model', 'vision', 'json-mode', 'timeout'):
         assert by_id[f'settings-{field}'][0] == 'input'
+    assert by_id['settings-json-mode'][1]['type'] == 'checkbox'
     for prefix in ('settings-', 'create-', ''):
         for field, maximum in (('max-steps', '1000'), ('max-calls', '1000'), ('max-seconds', '3600')):
             control = by_id[prefix + field][1]
@@ -159,7 +160,7 @@ def test_console_exposes_global_settings(tmp_path):
                        'settings-load-status', 'settings-feedback', 'settings-key-feedback',
                        'budget-feedback', 'budget-save', 'settings-save', 'settings-key-clear'):
         assert identifier in by_id
-    for field in ('base-url', 'model', 'vision', 'request-timeout', 'default-budget'):
+    for field in ('base-url', 'model', 'vision', 'json-mode', 'request-timeout', 'default-budget'):
         assert f'settings-source-{field}' in by_id
     assert public['has_api_key'] is True and public['api_key_source'] == 'environment'
     assert not ({'api_key', 'secret', 'encrypted_key'} & public.keys())
@@ -323,6 +324,21 @@ def test_message_routes_check_session_and_queue_without_actions(api):
     assert manager._entries[first].desktop.inputs == []
 
 
+def test_waiting_message_api_accepts_saved_instruction_without_model(api):
+    client, headers, manager, _ = api
+    sid = create_ready(client, headers, manager)
+    manager._entries[sid].data['state'] = 'waiting'
+    manager.update_planner(None)
+    response = client.post(f'/api/sessions/{sid}/messages', headers=headers,
+                           json={'content': 'Continue the original goal'})
+    assert response.status_code == 200
+    assert response.json()['status'] == 'queued'
+    assert client.get(f'/api/sessions/{sid}/messages').json() == [response.json()]
+    session = client.get(f'/api/sessions/{sid}').json()
+    assert session['state'] == 'waiting' and not session['busy']
+    assert 'API key' in session['error']
+
+
 def test_message_history_is_latest_bounded_and_chronological(api):
     client, headers, manager, _ = api
     sid = create_ready(client, headers, manager)
@@ -438,9 +454,11 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     assert key_response.json()['has_api_key'] is True
     assert key_response.json()['api_key_source'] == 'dpapi'
     assert manager.planner.api_key == 'replacement-fake-secret'
+    assert manager.planner.json_mode is True
     previous = manager.planner
     response = client.patch('/api/settings', headers=headers, json={
         'base_url': 'https://model.test/v1', 'model': ' test-model ', 'vision': False,
+        'json_mode': False,
         'request_timeout': 12, 'default_budget': {'max_calls': 2},
     })
     assert response.status_code == 200
@@ -448,6 +466,11 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     assert manager.planner.base_url == 'https://model.test/v1'
     assert manager.planner.model == 'test-model' and manager.planner.vision is False
     assert manager.planner.timeout == 12
+    assert manager.planner.json_mode is False
+    assert response.json()['json_mode'] is False
+    assert response.json()['sources']['json_mode'] == 'config'
+    assert response.json()['read_only']['json_mode'] is False
+    assert json.loads(settings._config_path.read_text())['json_mode'] is False
     assert manager.planner.api_key == 'replacement-fake-secret'
     assert json.loads(settings._config_path.read_text())['default_budget']['max_calls'] == 2
     for text in (key_response.text, response.text, client.get('/api/settings').text):
@@ -464,6 +487,8 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     ('/api/settings', 'PATCH', {'unknown': {'api_key': 'submitted-fake-secret'}}),
     ('/api/settings', 'PATCH', {'model': {'api_key': 'submitted-fake-secret'}}),
     ('/api/settings', 'PATCH', {'vision': 'submitted-fake-secret'}),
+    ('/api/settings', 'PATCH', {'json_mode': 'submitted-fake-secret'}),
+    ('/api/settings', 'PATCH', {'json_mode': 0}),
     ('/api/settings', 'PATCH', {'default_budget': {'max_calls': 'submitted-fake-secret'}}),
     ('/api/settings', 'PATCH', ['submitted-fake-secret']),
     ('/api/settings/api-key', 'PUT', {'api_key': {'nested': 'submitted-fake-secret'}}),

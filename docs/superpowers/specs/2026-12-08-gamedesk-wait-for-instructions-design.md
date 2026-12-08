@@ -1,7 +1,7 @@
 # GameDesk completed-run instruction waiting design
 
 Date: 2026-12-08
-Status: Design approved in conversation; implementation pending.
+Status: Design approved in conversation; implementation and focused review complete. Final full regression, live verification, commit and upload pending.
 
 ## Problem
 
@@ -29,7 +29,9 @@ The UI labels the new state “等待指令”. The conversation composer remain
 
 `add_message()` must decide whether to dispatch while holding the manager lock so message persistence and the waiting-state check cannot be interleaved inconsistently. If the session is waiting and no worker is active, it starts a fresh run immediately using the current planner and budget.
 
-A message can arrive after the last planning cycle has claimed messages but before the completing worker has released the desktop. In this case, `add_message()` queues the instruction and leaves dispatch to the worker finalizer. After requeuing any unaccepted claimed messages, freezing the run clock, and releasing desktop input, the finalizer checks under the manager lock whether the session is still waiting and has queued user messages. If so, it clears the old worker reference and starts the next generation. If the message arrives after that check, it sees the cleared worker reference and starts the run itself. The state check prevents auto-restart after stop, pause, manual takeover, or error.
+A message can arrive after the last planning cycle has claimed messages but before the completing worker has released the desktop. In this case, `add_message()` queues the instruction and leaves dispatch to the worker finalizer. After requeuing any unaccepted claimed messages, freezing the run clock, and releasing desktop input, the finalizer clears its own worker reference under the manager lock and checks the generation, waiting state and newer queued user messages. If eligible, it starts the next generation. If the message arrives after that check, it sees the cleared worker reference and starts the run itself. The generation and state checks prevent auto-restart after stop, pause, manual takeover, or error.
+
+Each run captures the latest conversation message ID before starting its worker and advances this boundary to the maximum ID of every claimed message, including rows excluded from bounded context. Only queued user messages newer than this boundary trigger finalizer handoff. Requeued expired guidance and context overflow therefore cannot start an endless series of fresh budgets; they wait for a newly submitted message or an explicit start. A message arriving during an observation that expires before any claim remains newer than the boundary and triggers exactly one fresh run.
 
 This preserves the existing single-action-executor guarantee: a new generation starts only after the old generation has completed desktop cleanup. Each generation keeps its planner snapshot and its own budget, as existing fresh starts do.
 

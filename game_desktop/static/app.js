@@ -5,6 +5,7 @@ const stateNames = {
   creating: "准备中",
   ready: "就绪",
   running: "运行中",
+  waiting: "等待指令",
   paused: "已暂停",
   manual: "人工接管",
   completed: "已完成",
@@ -139,6 +140,7 @@ function renderBudget(session) {
 
 const settingsFieldIds = {
   base_url: "settings-base-url", model: "settings-model", vision: "settings-vision",
+  json_mode: "settings-json-mode",
   request_timeout: "settings-timeout",
 };
 
@@ -178,7 +180,7 @@ function renderSettings() {
 function fillSettingsDraft() {
   if (!settingsSnapshot) return;
   for (const [field, id] of Object.entries(settingsFieldIds)) {
-    if (field === "vision") ui(id).checked = Boolean(settingsSnapshot[field]);
+    if (field === "vision" || field === "json_mode") ui(id).checked = Boolean(settingsSnapshot[field]);
     else if (ui(id).value !== String(settingsSnapshot[field])) ui(id).value = settingsSnapshot[field];
   }
   writeBudget("settings-", settingsSnapshot.default_budget || defaultBudget);
@@ -233,7 +235,7 @@ function ordinarySettingsValues() {
   const values = {};
   for (const [field, id] of Object.entries(settingsFieldIds)) {
     if (settingsSnapshot.read_only?.[field]) continue;
-    values[field] = field === "vision" ? ui(id).checked :
+    values[field] = (field === "vision" || field === "json_mode") ? ui(id).checked :
       field === "request_timeout" ? Number(ui(id).value) : ui(id).value.trim();
   }
   if ("base_url" in values) {
@@ -680,7 +682,7 @@ function renderSession(session) {
   ui("resume-agent").disabled = actions.has("resume");
   ui("resume-agent").textContent =
     session.state === "manual" ? "▶ 交还 Agent" : "▶ 继续 Agent";
-  ui("stop-agent").hidden = !running && !resumable;
+  ui("stop-agent").hidden = !running && !resumable && session.state !== "waiting";
   ui("stop-agent").disabled = actions.has("stop");
   ui("manual-control").hidden = session.state === "manual";
   ui("manual-control").disabled = session.state === "creating" || actions.has("manual");

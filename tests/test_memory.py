@@ -3,6 +3,23 @@ import json
 
 import pytest
 
+
+def test_has_queued_user_messages(tmp_path):
+    store = MemoryStore(tmp_path / 'queue.db')
+    assert not store.has_queued_user_messages('s1')
+    store.add_conversation_message('other', 'user', 'Other session')
+    store.add_conversation_message('s1', 'assistant', 'Result')
+    store.add_conversation_message('s1', 'user', 'Old instruction', status='processed')
+    assert not store.has_queued_user_messages('s1')
+    queued = store.add_conversation_message('s1', 'user', 'New instruction')
+    assert store.has_queued_user_messages('s1')
+    assert not store.has_queued_user_messages('s1', after_id=queued['id'])
+    assert store.has_queued_user_messages('s1', after_id=queued['id'] - 1)
+    store.claim_pending_messages('s1')
+    assert not store.has_queued_user_messages('s1')
+    store.finish_messages([queued['id']], 'queued')
+    assert store.has_queued_user_messages('s1')
+
 from game_desktop.memory import MemoryStore, game_key
 
 

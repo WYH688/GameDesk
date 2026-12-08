@@ -342,6 +342,9 @@ label textarea {
   background: #3c9360;
   box-shadow: 0 0 0 3px #3c936015;
 }
+.session-item .status-dot.waiting {
+  background: #488695;
+}
 .session-item .status-dot.error {
   background: var(--red);
 }
@@ -412,6 +415,11 @@ label textarea {
   color: var(--green);
   background: #e5efdf;
   border-color: #cbdcc3;
+}
+.state-label.waiting {
+  color: #326d7c;
+  background: #e5f0f3;
+  border-color: #c9dde2;
 }
 .state-label.error {
   color: var(--red);

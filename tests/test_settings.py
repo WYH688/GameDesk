@@ -35,7 +35,7 @@ def test_public_is_an_allowlist_and_never_exposes_unrelated_secrets(tmp_path):
 
     assert result == store.public()
     assert set(result) == {
-        *DEFAULT_CONFIG, 'default_budget', 'sources', 'read_only',
+        *DEFAULT_CONFIG, 'json_mode', 'default_budget', 'sources', 'read_only',
         'has_api_key', 'api_key_source', 'key_read_only',
     }
     assert result['default_budget'] == DEFAULT_BUDGET
@@ -62,6 +62,9 @@ def test_environment_precedence_sources_and_read_only_fields(tmp_path):
     assert result['read_only']['base_url'] is True
     assert result['read_only']['model'] is True
     assert result['read_only']['vision'] is False
+    assert result['json_mode'] is True
+    assert result['sources']['json_mode'] == 'default'
+    assert result['read_only']['json_mode'] is False
     assert result['api_key_source'] == 'environment'
     assert result['key_read_only'] is True
     for field in ('base_url', 'model'):
@@ -126,6 +129,7 @@ def test_updates_validate_normalize_and_preserve_unrelated_json(tmp_path):
     {'base_url': 'file:///secret-input'}, {'base_url': 'https://user:secret-input@test/'},
     {'base_url': 123}, {'model': ''}, {'model': '  '}, {'model': False},
     {'vision': 'true'}, {'vision': 1}, {'request_timeout': False},
+    {'json_mode': 'secret-input'}, {'json_mode': 1}, {'json_mode': None},
     {'request_timeout': 0}, {'request_timeout': -1}, {'request_timeout': 601},
     {'request_timeout': float('nan')}, {'request_timeout': float('inf')},
     {'default_budget': {'max_steps': 0}}, {'default_budget': {'max_calls': True}},
@@ -154,9 +158,29 @@ def test_default_values_when_config_is_absent(tmp_path):
     assert public['base_url'] == 'https://api.openai.com/v1'
     assert public['model'] == 'gpt-4.1'
     assert public['vision'] is True
+    assert public['json_mode'] is True
     assert public['request_timeout'] == 45
     assert public['default_budget'] == DEFAULT_BUDGET
     assert set(public['sources'].values()) == {'default'}
+
+
+def test_json_mode_false_persists_and_reloads_as_config(tmp_path):
+    store = make_store(tmp_path)
+    public = store.update({'json_mode': False})
+    assert public['json_mode'] is False
+    assert public['sources']['json_mode'] == 'config'
+    assert public['read_only']['json_mode'] is False
+    assert store.runtime_config()['json_mode'] is False
+    assert json.loads((tmp_path / 'config.json').read_text())['json_mode'] is False
+    restored = SettingsStore(tmp_path / 'config.json', tmp_path / 'secret', environ={})
+    assert restored.public()['json_mode'] is False
+    assert restored.runtime_config()['json_mode'] is False
+
+
+def test_invalid_json_mode_config_uses_safe_error(tmp_path):
+    with pytest.raises(ValueError, match='Invalid settings value') as error:
+        make_store(tmp_path, {**DEFAULT_CONFIG, 'json_mode': 'secret-input'})
+    assert 'secret-input' not in str(error.value)
 
 
 def test_public_runtime_and_update_input_are_defensive_copies(tmp_path):

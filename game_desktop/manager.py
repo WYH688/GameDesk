@@ -61,7 +61,7 @@ class SessionManager:
                     raise ValueError('Saved desktop is stopped. Delete this session and create a new desktop.')
                 entry.desktop = self.desktop_factory(handle)
                 entry.desktop.release_all()
-                state = previous_state if previous_state in ('ready', 'completed', 'stopped') else 'paused'
+                state = previous_state if previous_state in ('ready', 'completed', 'waiting', 'stopped') else 'paused'
                 if state == 'paused':
                     # Capture legacy run limits before the saved next-start budget can be edited.
                     entry.data.setdefault('active_budget', dict(entry.data['budget']))
@@ -202,8 +202,22 @@ class SessionManager:
     def add_message(self, sid, content):
         content = ConversationMessageCreate(content=content).content
         with self.lock:
-            self._entry(sid)
-            return self.store.add_conversation_message(sid, 'user', content)
+            e = self._entry(sid)
+            message = self.store.add_conversation_message(sid, 'user', content)
+            self._dispatch_waiting(e)
+            return message
+
+    def _dispatch_waiting(self, e):
+        """Called under the manager lock, after any prior worker released input."""
+        if e.data['state'] != 'waiting' or (e.worker and e.worker.is_alive()):
+            return
+        try:
+            self.start(e.data['id'])
+        except ValueError as exc:
+            # The message has already been saved; report configuration trouble
+            # on the session without making submission appear to have failed.
+            e.data['error'] = str(exc)[:1000]
+            self._save(e)
 
     def add_memory(self, sid, kind, content, source='user'):
         with self.lock:
@@ -249,7 +263,11 @@ class SessionManager:
             generation = e.generation
             e.data.update(state='running', error='', outcome='')
             self._save(e)
-            e.worker = threading.Thread(target=self._run, args=(e, generation, run_budget, run_planner), daemon=True)
+            recent = self.store.conversation_messages(sid, limit=1)
+            message_boundary = recent[-1]['id'] if recent else 0
+            e.worker = threading.Thread(
+                target=self._run, args=(e, generation, run_budget, run_planner, message_boundary), daemon=True,
+            )
             e.worker.start()
         return self.get(sid)
 
@@ -259,7 +277,7 @@ class SessionManager:
     def _current(self, e, generation):
         return e.generation == generation and e.data['state'] == 'running'
 
-    def _run(self, e, generation, budget, planner):
+    def _run(self, e, generation, budget, planner, message_boundary):
         started = time.monotonic()
         with self.lock:
             e.running_since = started
@@ -290,6 +308,9 @@ class SessionManager:
                     # this cycle through the atomic claim, never a follow-up history read.
                     recent = self.store.conversation_messages(e.data['id'], limit=CONVERSATION_LIMIT)
                     claimed = self.store.claim_pending_messages(e.data['id'])
+                    # Include omitted rows in the boundary too. Old/expired or
+                    # oversized guidance must not create endless fresh budgets.
+                    message_boundary = max([message_boundary, *(message['id'] for message in claimed)])
                     messages = bounded_conversation([
                         *(message for message in recent if message['status'] == 'processed'), *claimed,
                     ])
@@ -364,7 +385,7 @@ class SessionManager:
                 if self._current(e, generation):
                     summary = f"Goal: {e.data['goal']}. Result: {outcome}; steps={e.data['steps']}; calls={e.data['calls']}."
                     self.store.add_session_episode(e.data['id'], e.data['game_id'], summary, outcome)
-                    e.data.update(state='completed', outcome=outcome)
+                    e.data.update(state='waiting', outcome=outcome)
                     self._event(e, 'completed', {'outcome': outcome, 'summary': summary})
                     result = 'Run budget reached.' if outcome == 'budget' else f'Run finished: {outcome}.'
                     self._assistant_message(e, result + f" Steps: {e.data['steps']}; model calls: {e.data['calls']}.", 'result')
@@ -387,7 +408,15 @@ class SessionManager:
                         self._finish_clock(e)
                         self._save(e)
                 finally:
-                    self._release(e)
+                    try:
+                        self._release(e)
+                    finally:
+                        with self.lock:
+                            if e.worker is threading.current_thread():
+                                e.worker = None
+                                if (e.generation == generation and e.data['state'] == 'waiting'
+                                        and self.store.has_queued_user_messages(e.data['id'], after_id=message_boundary)):
+                                    self._dispatch_waiting(e)
 
     def _release(self, e):
         if e.desktop:
@@ -397,9 +426,11 @@ class SessionManager:
                 except Exception as exc:
                     self._event(e, 'release_error', {'error': str(exc)[:300]})
 
-    def _interrupt(self, sid, state):
+    def _interrupt(self, sid, state, *, preserve_waiting=False):
         with self.lock:
             e = self._entry(sid)
+            if preserve_waiting and e.data['state'] == 'waiting':
+                state = 'waiting'
             if state in ('paused', 'manual') and not e.desktop:
                 raise ValueError('Desktop is not ready')
             e.generation += 1
@@ -453,6 +484,7 @@ class SessionManager:
             del self._entries[sid]
 
     def shutdown(self):
-        # Retain desktops for viewing and recovery. Every worker is invalidated first.
+        # Retain desktops and waiting state for recovery. Invalidate each worker
+        # before releasing input so a finalizer cannot dispatch queued guidance.
         for sid in list(self._entries):
-            self.stop(sid)
+            self._interrupt(sid, 'stopped', preserve_waiting=True)

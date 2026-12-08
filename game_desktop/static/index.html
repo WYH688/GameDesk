@@ -454,6 +454,13 @@
               </div>
               <p class="field-hint">启用后，Agent 会将游戏截图用于观察和决策；需要支持视觉的模型。</p>
             </div>
+            <div class="settings-field settings-vision-field">
+              <div class="settings-label-row">
+                <label for="settings-json-mode" class="settings-checkbox"><input id="settings-json-mode" type="checkbox" aria-describedby="settings-json-mode-hint" /><span>要求 API 使用 JSON 输出模式</span></label>
+                <span id="settings-source-json-mode" class="settings-source">默认值</span>
+              </div>
+              <p id="settings-json-mode-hint" class="field-hint">默认开启。若服务商不支持此模式，可关闭以兼容；所有动作仍须通过本地校验。</p>
+            </div>
             <div class="settings-field">
               <div class="settings-label-row"><label for="settings-timeout">请求超时 <span class="optional">秒</span></label><span id="settings-source-request-timeout" class="settings-source">默认值</span></div>
               <input id="settings-timeout" type="number" min="0" max="600" step="any" required aria-describedby="settings-timeout-hint" />

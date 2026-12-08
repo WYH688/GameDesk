@@ -72,8 +72,10 @@ def setup(tmp_path):
 def test_budget_stops_calls_and_memory_reused(setup):
     manager, planner, sid = setup
     manager.start(sid, RunBudget(max_steps=2, max_calls=1, max_seconds=10))
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: not manager.is_busy(sid))
     session = manager.get(sid)
+    assert session['state'] == 'waiting'
+    assert any(event['kind'] == 'completed' for event in session['events'])
     assert session['calls'] == session['steps'] == 1
     assert session['outcome'] == 'budget'
     assert planner.memories[0]['kind'] == 'rules'
@@ -101,7 +103,7 @@ def test_set_budget_updates_saved_budget_and_next_start_uses_it(setup):
     assert manager.get(sid)['budget'] == budget.model_dump()
     assert manager.store.get_session(sid)['budget'] == budget.model_dump()
     manager.start(sid)
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: manager.get(sid)['state'] == 'waiting')
 
     session = manager.get(sid)
     assert session['budget'] == budget.model_dump()
@@ -128,7 +130,7 @@ def test_running_worker_keeps_budget_captured_at_start(setup, monkeypatch):
 
     manager.set_budget(sid, RunBudget(max_calls=1, max_seconds=10))
     worker_gate.set()
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: manager.get(sid)['state'] == 'waiting')
 
     session = manager.get(sid)
     assert session['calls'] == 2
@@ -161,7 +163,7 @@ def test_first_resume_from_manual_preserves_active_budget_on_later_resume(setup)
     assert manager.store.get_session(sid)['active_budget'] == original_budget.model_dump()
 
     planner.gate.set()
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: manager.get(sid)['state'] == 'waiting')
     assert manager.get(sid)['calls'] == 2
     assert manager.get(sid)['steps'] == 1
 
@@ -199,13 +201,13 @@ def test_resume_keeps_active_budget_after_saved_budget_changes(setup, recover):
     assert resumed['elapsed_seconds'] >= 2
 
     planner.gate.set()
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: manager.get(sid)['state'] == 'waiting')
     assert manager.get(sid)['calls'] == 2
     assert manager.get(sid)['steps'] == 1
 
     until(lambda: not manager.is_busy(sid))
     manager.start(sid)
-    until(lambda: manager.get(sid)['state'] == 'completed')
+    until(lambda: manager.get(sid)['state'] == 'waiting')
     assert manager.get(sid)['active_budget'] == next_budget.model_dump()
     assert manager.get(sid)['calls'] == 1
     manager.shutdown()
@@ -239,7 +241,7 @@ def test_legacy_recovery_preserves_run_budget_before_next_budget_edit(setup, sav
     assert restored.store.get_session(sid)['active_budget'] == original_budget.model_dump()
 
     planner.gate.set()
-    until(lambda: restored.get(sid)['state'] == 'completed')
+    until(lambda: restored.get(sid)['state'] == 'waiting')
     assert restored.get(sid)['calls'] == 2
     assert restored.get(sid)['steps'] == 1
     restored.shutdown()
@@ -724,6 +726,296 @@ class RecordingPlanner:
 
 def user_messages(manager, sid):
     return [message for message in manager.store.conversation_messages(sid, limit=1000) if message['role'] == 'user']
+
+
+@pytest.mark.parametrize('outcome', ['won', 'lost', 'done'])
+def test_terminal_outcomes_wait_idle_with_result_preserved(setup, outcome):
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome=outcome)
+    manager.update_planner(planner)
+    manager.start(sid)
+    until(lambda: not manager.is_busy(sid))
+
+    session = manager.get(sid)
+    assert session['state'] == 'waiting'
+    assert session['outcome'] == outcome
+    assert session['steps'] == session['calls'] == 1
+    assert len(planner.messages) == 1
+    assert manager.store.get_session(sid)['state'] == 'waiting'
+    assert any(event['kind'] == 'completed' and event['payload']['outcome'] == outcome
+               for event in session['events'])
+    assert any(row['kind'] == 'episode' for row in session['memories'])
+    assert manager.messages(sid)[-1]['metadata']['kind'] == 'result'
+    assert manager._entries[sid].running_since is None
+
+
+def test_waiting_message_starts_fresh_run_with_original_goal(setup):
+    manager, _, sid = setup
+    first = RecordingPlanner()
+    manager.update_planner(first)
+    manager.start(sid, RunBudget(max_calls=2, max_seconds=10))
+    until(lambda: not manager.is_busy(sid))
+    assert manager.get(sid)['calls'] == 2
+    manager._entries[sid].elapsed = 5
+    second = RecordingPlanner()
+    second.result = Decision(outcome='done')
+    second.gate.clear()
+    goals = []
+    decide = second.decide
+    def record_goal(observation, goal, memories, history, messages=()):
+        goals.append(goal)
+        return decide(observation, goal, memories, history, messages=messages)
+    second.decide = record_goal
+    manager.update_planner(second)
+    budget = RunBudget(max_calls=1, max_seconds=10)
+    manager.set_budget(sid, budget)
+    message = manager.add_message(sid, 'Look for another level')
+    try:
+        assert second.entered.wait(2)
+        assert manager.get(sid)['elapsed_seconds'] < 5
+        assert manager.get(sid)['active_budget'] == budget.model_dump()
+        assert goals == ['Play']
+        assert any(row['id'] == message['id'] for row in second.messages[0])
+    finally:
+        second.gate.set()
+    until(lambda: not manager.is_busy(sid))
+    assert manager.get(sid)['state'] == 'waiting'
+    assert manager.get(sid)['steps'] == manager.get(sid)['calls'] == 1
+    assert user_messages(manager, sid)[0]['status'] == 'processed'
+    assert len(first.messages) == 2 and len(second.messages) == 1
+
+
+@pytest.mark.parametrize('arrival', ['model', 'release'])
+@pytest.mark.parametrize('stop', [False, True])
+def test_waiting_message_during_finalizer_dispatches_after_release(setup, monkeypatch, arrival, stop):
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome='done')
+    planner.gate.clear()
+    manager.update_planner(planner)
+    released = threading.Event()
+    cleanup_gate = threading.Event()
+    original_release = manager._release
+    def blocked_release(entry):
+        original_release(entry)
+        if threading.current_thread() is entry.worker and not released.is_set():
+            released.set()
+            assert cleanup_gate.wait(3)
+    monkeypatch.setattr(manager, '_release', blocked_release)
+    manager.start(sid)
+    assert planner.entered.wait(2)
+    old_worker = manager._entries[sid].worker
+    try:
+        if arrival == 'model':
+            message = manager.add_message(sid, 'Start the next round')
+        planner.gate.set()
+        assert released.wait(2)
+        assert manager.get(sid)['state'] == 'waiting'
+        if arrival == 'release':
+            message = manager.add_message(sid, 'Start the next round')
+        assert len(planner.messages) == 1
+        assert user_messages(manager, sid)[0]['status'] == 'queued'
+        if stop:
+            manager.stop(sid)
+    finally:
+        cleanup_gate.set()
+        planner.gate.set()
+    old_worker.join(3)
+    until(lambda: not manager.is_busy(sid))
+    assert len(planner.messages) == (1 if stop else 2)
+    assert manager.get(sid)['state'] == ('stopped' if stop else 'waiting')
+    assert user_messages(manager, sid)[0]['status'] == ('queued' if stop else 'processed')
+    if not stop:
+        assert message['id'] in [row['id'] for row in planner.messages[1]]
+    assert manager._entries[sid].worker is None
+
+
+@pytest.mark.parametrize('state', ['ready', 'paused', 'manual', 'stopped', 'error'])
+def test_messages_do_not_auto_start_outside_waiting(setup, state):
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    manager.update_planner(planner)
+    manager._entries[sid].data['state'] = state
+    message = manager.add_message(sid, 'Use the left path')
+    assert manager.get(sid)['state'] == state
+    assert not manager.is_busy(sid)
+    assert planner.messages == []
+    assert message['status'] == 'queued'
+
+
+def test_waiting_state_recovers_idle_until_new_message(setup):
+    manager, _, sid = setup
+    entry = manager._entries[sid]
+    entry.data['state'] = 'waiting'
+    manager._save(entry)
+    manager.store.add_conversation_message(sid, 'user', 'Queued before restart')
+    runtime = Runtime()
+    runtime.recover = lambda session_id: {**runtime.create(session_id), 'running': True}
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome='done')
+    restored = SessionManager(manager.store, runtime, planner, desktop_factory=Desktop)
+    restored._entries[sid].desktop.url = 'https://game.test/'
+    try:
+        assert restored.get(sid)['state'] == 'waiting'
+        assert planner.messages == [] and not restored.is_busy(sid)
+        restored.add_message(sid, 'Continue the original goal')
+        until(lambda: not restored.is_busy(sid))
+        assert len(planner.messages) == 1
+        assert all(row['status'] == 'processed' for row in user_messages(restored, sid))
+    finally:
+        restored.shutdown()
+
+
+def test_shutdown_preserves_completed_waiting_session_for_idle_recovery(setup):
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome='done')
+    manager.update_planner(planner)
+    manager.start(sid)
+    until(lambda: not manager.is_busy(sid))
+    entry = manager._entries[sid]
+    generation, releases = entry.generation, entry.desktop.releases
+    manager.store.add_conversation_message(sid, 'user', 'Queued before shutdown')
+
+    manager.shutdown()
+
+    assert manager.get(sid)['state'] == 'waiting'
+    assert manager.store.get_session(sid)['state'] == 'waiting'
+    assert manager.get(sid)['outcome'] == 'done'
+    assert entry.generation == generation + 1
+    assert entry.running_since is None
+    assert entry.desktop.releases == releases + 1
+    runtime = Runtime()
+    runtime.recover = lambda session_id: {**runtime.create(session_id), 'running': True}
+    restored_planner = RecordingPlanner()
+    restored = SessionManager(manager.store, runtime, restored_planner, desktop_factory=Desktop)
+    try:
+        assert restored.get(sid)['state'] == 'waiting'
+        assert not restored.is_busy(sid)
+        assert restored_planner.messages == []
+        assert user_messages(restored, sid)[0]['status'] == 'queued'
+    finally:
+        restored.shutdown()
+
+
+def test_shutdown_invalidates_waiting_finalizer_without_dispatching_queued_guidance(setup, monkeypatch):
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome='done')
+    manager.update_planner(planner)
+    released, cleanup_gate = threading.Event(), threading.Event()
+    original_release = manager._release
+    def blocked_worker_release(entry):
+        original_release(entry)
+        if threading.current_thread() is entry.worker:
+            released.set()
+            assert cleanup_gate.wait(3)
+    monkeypatch.setattr(manager, '_release', blocked_worker_release)
+    manager.start(sid)
+    assert released.wait(2)
+    entry = manager._entries[sid]
+    worker, generation = entry.worker, entry.generation
+    try:
+        manager.add_message(sid, 'Continue after restarting the server')
+        manager.shutdown()
+        assert manager.get(sid)['state'] == 'waiting'
+        assert entry.generation == generation + 1
+    finally:
+        cleanup_gate.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    assert entry.worker is None
+    assert entry.generation == generation + 1
+    assert len(planner.messages) == 1
+    assert user_messages(manager, sid)[0]['status'] == 'queued'
+    assert manager.store.get_session(sid)['state'] == 'waiting'
+
+
+@pytest.mark.parametrize('state', ['ready', 'running', 'paused', 'manual', 'stopped', 'error', 'completed'])
+def test_shutdown_stops_non_waiting_sessions(setup, state):
+    manager, _, sid = setup
+    entry = manager._entries[sid]
+    entry.data['state'] = state
+    generation, releases = entry.generation, entry.desktop.releases
+
+    manager.shutdown()
+
+    assert manager.get(sid)['state'] == 'stopped'
+    assert manager.store.get_session(sid)['state'] == 'stopped'
+    assert entry.generation == generation + 1
+    assert entry.desktop.releases == releases + 1
+
+
+def test_waiting_message_without_planner_is_accepted_and_preserved(setup):
+    manager, _, sid = setup
+    manager._entries[sid].data['state'] = 'waiting'
+    manager.update_planner(None)
+    message = manager.add_message(sid, 'Continue when configured')
+    assert message['status'] == 'queued'
+    assert user_messages(manager, sid)[0]['id'] == message['id']
+    assert manager.get(sid)['state'] == 'waiting'
+    assert 'API key' in manager.get(sid)['error']
+    assert not manager.is_busy(sid)
+
+
+def test_guidance_during_expired_first_observation_starts_one_fresh_run(setup, monkeypatch):
+    import game_desktop.manager as module
+    manager, _, sid = setup
+    planner = RecordingPlanner()
+    planner.result = Decision(outcome='done')
+    manager.update_planner(planner)
+    observed, gate = threading.Event(), threading.Event()
+    desktop = manager._entries[sid].desktop
+    original_observe = desktop.observe
+    offset = [0]
+    real_clock = time.monotonic
+    monkeypatch.setattr(module.time, 'monotonic', lambda: real_clock() + offset[0])
+    def blocked_first_observation():
+        if not observed.is_set():
+            observed.set()
+            assert gate.wait(3)
+        return original_observe()
+    monkeypatch.setattr(desktop, 'observe', blocked_first_observation)
+    manager.start(sid, RunBudget(max_calls=1, max_seconds=10))
+    assert observed.wait(2)
+    try:
+        message = manager.add_message(sid, 'Continue after observing')
+        offset[0] = 11
+    finally:
+        gate.set()
+    until(lambda: not manager.is_busy(sid))
+    assert len(planner.messages) == 1
+    assert planner.messages[0][0]['id'] == message['id']
+    assert user_messages(manager, sid)[0]['status'] == 'processed'
+    assert manager.get(sid)['state'] == 'waiting'
+    assert manager._entries[sid].generation == 2
+    assert sorted(event['payload']['outcome'] for event in manager.get(sid)['events']
+                  if event['kind'] == 'completed') == ['budget', 'done']
+
+
+def test_connect_retries_use_one_run_call_and_one_trace(setup, monkeypatch):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.planner as module
+
+    manager, _, sid = setup
+    attempts = []
+    def handle(request):
+        attempts.append(request.url.path)
+        if len(attempts) < 3:
+            raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]')
+        return httpx.Response(200, json={'output_text': '{"outcome":"done","actions":[]}'})
+    monkeypatch.setattr(module.time, 'sleep', lambda delay: None)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', vision=False, client=client))
+        manager.start(sid, RunBudget(max_calls=1, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    assert attempts == ['/v1/responses'] * 3
+    assert manager.get(sid)['state'] == 'waiting'
+    assert manager.get(sid)['calls'] == manager.get(sid)['steps'] == 1
+    traces = manager.store.list_model_traces(sid)
+    assert len(traces) == 1 and traces[0]['status'] == 'success'
 
 
 def test_guidance_arriving_during_request_waits_for_next_decision(setup):

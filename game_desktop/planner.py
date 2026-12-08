@@ -5,6 +5,7 @@ import base64
 import binascii
 import json
 import re
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -43,9 +44,12 @@ Do not invoke shells or use game-internal variables, hidden state, score manipul
 CONVERSATION_LIMIT = 20
 CONVERSATION_CHAR_LIMIT = 24000
 MESSAGE_CHAR_LIMIT = 6000
+_CONNECT_RETRY_DELAYS = (0.25, 0.75)
 _AUTHORIZATION_HEADER = re.compile(
     r'(\bauthorization\s*:\s*)(bearer|basic)([ \t]+)([^\s,;]+)', re.IGNORECASE,
 )
+_TRANSPORT_CREDENTIAL = re.compile(r'\b(?:bearer|basic)\s+[^\s,;]+', re.IGNORECASE)
+_TRANSPORT_URL = re.compile(r'\b[a-z][a-z0-9+.-]*://[^\s<>"]+', re.IGNORECASE)
 _RUN_SUMMARY = re.compile(
     r'^(Goal: .*\. Result: (?:budget|error|won|lost|done); steps=\d+; calls=\d+)\.(?:\s+.*)?$',
     re.DOTALL,
@@ -83,6 +87,35 @@ def _redact_trace_response(response_body, api_key):
         lambda match: match.group(1) + match.group(2) + match.group(3) + '[REDACTED]',
         response_body,
     )
+
+
+def _safe_transport_diagnostic(exc, api_key):
+    """Retain a bounded transport reason without credentials or URL secrets."""
+    detail = str(exc)
+    if api_key:
+        detail = detail.replace(api_key, '[REDACTED]')
+    detail = ' '.join(detail.split())
+    detail = _TRANSPORT_CREDENTIAL.sub('[REDACTED]', detail)
+
+    def safe_url(match):
+        url, suffix = match.group(), ''
+        # Apostrophes are valid URL characters. Only a final enclosing quote
+        # (and its punctuation) belongs outside the URL being sanitized.
+        if match.start() and detail[match.start() - 1] == "'":
+            closing_quote = re.search(r"'[.,:;!?)]*$", url)
+            if closing_quote:
+                url, suffix = url[:closing_quote.start()], closing_quote.group()
+        try:
+            parsed = urlsplit(url)
+            return urlunsplit((parsed.scheme, parsed.netloc.rsplit('@', 1)[-1], parsed.path, '', '')) + suffix
+        except ValueError:
+            return '[REDACTED URL]' + suffix
+
+    detail = _TRANSPORT_URL.sub(safe_url, detail)
+    diagnostic = 'Network request failed (' + type(exc).__name__ + ')'
+    if detail:
+        diagnostic += ': ' + detail
+    return diagnostic[:300]
 
 
 def _responses_output_text(data):
@@ -164,12 +197,13 @@ def bounded_conversation(messages):
 
 
 class ModelPlanner:
-    def __init__(self, base_url, model, api_key, timeout=60, vision=True, client=None):
+    def __init__(self, base_url, model, api_key, timeout=60, vision=True, client=None, *, json_mode=True):
         self.base_url = web_url(base_url).rstrip('/')
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
         self.vision = vision
+        self.json_mode = json_mode
         self.client = client or httpx.Client(timeout=timeout)
 
     def decide(self, observation, goal, memories, history, messages=()) -> Decision:
@@ -202,9 +236,10 @@ class ModelPlanner:
             'model': self.model,
             'instructions': SYSTEM_PROMPT,
             'input': [{'role': 'user', 'content': content}],
-            'text': {'format': {'type': 'json_object'}},
             'max_output_tokens': 2048,
         }
+        if self.json_mode:
+            payload['text'] = {'format': {'type': 'json_object'}}
         endpoint = _responses_endpoint(self.base_url)
         trace_id = None
         if trace_started is not None:
@@ -222,12 +257,19 @@ class ModelPlanner:
                 trace_finished(trace_id, status, http_status, response_body, error)
 
         try:
-            response = self.client.post(
-                endpoint, json=payload,
-                headers={'Authorization': 'Bearer ' + self.api_key}, timeout=self.timeout,
-            )
+            for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
+                try:
+                    response = self.client.post(
+                        endpoint, json=payload,
+                        headers={'Authorization': 'Bearer ' + self.api_key}, timeout=self.timeout,
+                    )
+                    break
+                except httpx.ConnectError:
+                    if attempt == len(_CONNECT_RETRY_DELAYS):
+                        raise
+                    time.sleep(_CONNECT_RETRY_DELAYS[attempt])
         except httpx.HTTPError as exc:
-            finish_trace('network_error', error='Network request failed (' + type(exc).__name__ + ')')
+            finish_trace('network_error', error=_safe_transport_diagnostic(exc, self.api_key))
             raise PlannerError('Model API request failed (' + type(exc).__name__ + ')') from exc
         response_body = _redact_trace_response(response.text, self.api_key)
         finish_trace(

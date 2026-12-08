@@ -405,6 +405,14 @@ class MemoryStore:
             ).fetchall()
         return [self._conversation_message(row) for row in claimed]
 
+    def has_queued_user_messages(self, session_id, *, after_id=0):
+        with self._connection() as connection:
+            return bool(connection.execute(
+                "SELECT EXISTS(SELECT 1 FROM conversation_messages "
+                "WHERE session_id=? AND role='user' AND status='queued' AND id>?)",
+                (session_id, after_id),
+            ).fetchone()[0])
+
     def finish_messages(self, message_ids, status, error=''):
         self._validate_message_status(status)
         message_ids = list(message_ids)
