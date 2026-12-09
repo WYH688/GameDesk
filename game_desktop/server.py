@@ -210,6 +210,7 @@ def create_app(manager=None, *, settings=None):
 
     @app.get('/api/sessions')
     def sessions():
+        manager.check_restored_desktops()
         return manager.list()
 
     @app.post('/api/sessions')
@@ -222,6 +223,7 @@ def create_app(manager=None, *, settings=None):
 
     @app.get('/api/sessions/{sid}')
     def session(sid: str):
+        manager.check_restored_desktops(sid)
         return manager.get(sid)
 
     @app.get('/api/sessions/{sid}/messages')

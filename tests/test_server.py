@@ -8,7 +8,24 @@ from game_desktop.manager import SessionManager
 from game_desktop.memory import MemoryStore
 from game_desktop.schemas import RunBudget
 from game_desktop.settings import SettingsStore
-from test_manager import Runtime, Planner, Desktop, until
+from test_manager import Runtime, Planner, Desktop, until, recovered_manager
+
+
+@pytest.mark.parametrize('path', ['/api/sessions', '/api/sessions/restored'])
+def test_session_read_restores_blank_page_after_app_construction(tmp_path, path):
+    manager = recovered_manager(tmp_path)
+    desktop = manager._entries['restored'].desktop
+    app = create_app(manager=manager)
+    assert desktop.navigations == []
+    with TestClient(app) as client:
+        assert desktop.navigations == []
+        assert client.get(path).status_code == 200
+        assert desktop.navigations == ['http://host.docker.internal:8777/demos/targets/']
+        assert client.get(path).status_code == 200
+        assert len(desktop.navigations) == 1
+        session = manager.get('restored')
+        assert session['state'] == 'waiting'
+        assert session['calls'] == session['steps'] == 0
 
 
 def test_write_token_origin_and_host(tmp_path):

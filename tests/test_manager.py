@@ -37,6 +37,36 @@ class Runtime:
         pass
 
 
+class RecoveredDesktop(Desktop):
+    def __init__(self, handle):
+        super().__init__(handle)
+        self.url = 'about:blank'
+        self.navigations = []
+        self.observations = 0
+        self.navigation_error = None
+
+    def navigate(self, url):
+        self.navigations.append(url)
+        if self.navigation_error:
+            raise self.navigation_error
+        super().navigate(url)
+
+    def observe(self):
+        self.observations += 1
+        return super().observe()
+
+
+def recovered_manager(tmp_path, *, state='waiting', planner=None):
+    store = MemoryStore(tmp_path/'recovered.db')
+    store.save_session(dict(
+        id='restored', game_id='saved-game', url='http://127.0.0.1:8777/demos/targets/',
+        goal='Play', state=state, steps=0, calls=0, budget=RunBudget(max_calls=1).model_dump(),
+    ))
+    runtime = Runtime()
+    runtime.recover = lambda sid: {**runtime.create(sid), 'running': True}
+    return SessionManager(store, runtime, planner, desktop_factory=RecoveredDesktop)
+
+
 class Planner:
     def __init__(self):
         self.entered = threading.Event()
@@ -295,6 +325,273 @@ def test_restart_persists_memory_but_not_live_desktop(setup):
     assert second.get(sid)['state'] == 'stopped'
     assert second.get(sid)['memories'][0]['content'] == 'Click targets'
     assert second.get(sid)['viewer_url'] == ''
+
+
+def test_recovered_blank_page_check_is_deferred_and_does_not_run_model(tmp_path):
+    manager = recovered_manager(tmp_path)
+    entry = manager._entries['restored']
+    try:
+        assert entry.desktop.navigations == []
+        assert entry.desktop.observations == 0
+        before = manager.get('restored')
+
+        manager.check_restored_desktops()
+        manager.check_restored_desktops('restored')
+
+        assert entry.desktop.navigations == ['http://host.docker.internal:8777/demos/targets/']
+        assert entry.desktop.observations == 2
+        after = manager.get('restored')
+        for field in ('state', 'calls', 'steps', 'budget', 'elapsed_seconds', 'viewer_url'):
+            assert after[field] == before[field]
+        assert not after['busy']
+        assert any(row['kind'] == 'desktop_page_restored' for row in after['events'])
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('url', [
+    'https://game.test/finished', 'https://other.test/', 'data:text/html,hello', 'chrome-error://chromewebdata/',
+])
+def test_recovered_valid_page_is_never_reloaded(tmp_path, url):
+    manager = recovered_manager(tmp_path)
+    desktop = manager._entries['restored'].desktop
+    desktop.url = url
+    try:
+        manager.check_restored_desktops()
+        manager.check_restored_desktops()
+        assert desktop.url == url
+        assert desktop.navigations == []
+        assert desktop.observations == 1
+    finally:
+        manager.shutdown()
+
+
+def test_recovered_page_failure_is_visible_and_polling_does_not_retry(tmp_path):
+    manager = recovered_manager(tmp_path)
+    desktop = manager._entries['restored'].desktop
+    desktop.navigation_error = RuntimeError('demo is unavailable')
+    try:
+        viewer = manager.get('restored')['viewer_url']
+        manager.check_restored_desktops()
+        manager.check_restored_desktops()
+        session = manager.get('restored')
+        assert len(desktop.navigations) == 1
+        assert session['viewer_url'] == viewer
+        assert session['state'] == 'waiting'
+        assert 'demo is unavailable' in session['error']
+        assert sum(row['kind'] == 'desktop_page_restore_error' for row in session['events']) == 1
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_page_check_skips_ineligible_desktops_without_waiting_for_input_lock(tmp_path, busy):
+    manager = recovered_manager(tmp_path)
+    entry = manager._entries['restored']
+    worker_gate = threading.Event()
+    check_finished = threading.Event()
+    if busy:
+        entry.worker = threading.Thread(target=lambda: worker_gate.wait(3))
+        entry.worker.start()
+    else:
+        manager.check_restored_desktops()
+
+    def check():
+        try:
+            manager.check_restored_desktops()
+        finally:
+            check_finished.set()
+
+    checker = threading.Thread(target=check)
+    entry.actions_lock.acquire()
+    try:
+        checker.start()
+        assert check_finished.wait(0.5), 'Polling waited for an ineligible desktop input lock'
+    finally:
+        entry.actions_lock.release()
+        checker.join(3)
+        worker_gate.set()
+        if busy:
+            entry.worker.join(3)
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('entrypoint', ['start', 'resume', 'message'])
+def test_blank_page_recovers_before_first_model_call(tmp_path, entrypoint):
+    seen_urls = []
+
+    class PagePlanner:
+        def decide(self, observation, goal, memories, history, messages=()):
+            seen_urls.append(observation['url'])
+            return Decision(outcome='done')
+
+    manager = recovered_manager(tmp_path, state='paused' if entrypoint == 'resume' else 'waiting', planner=PagePlanner())
+    try:
+        if entrypoint == 'message':
+            manager.add_message('restored', 'Continue')
+        else:
+            getattr(manager, entrypoint)('restored')
+        until(lambda: not manager.is_busy('restored'))
+        assert seen_urls == ['http://host.docker.internal:8777/demos/targets/']
+        assert manager.get('restored')['calls'] == 1
+    finally:
+        manager.shutdown()
+
+
+def test_blank_page_navigation_failure_prevents_model_call(tmp_path):
+    planner = Planner()
+    manager = recovered_manager(tmp_path, planner=planner)
+    manager._entries['restored'].desktop.navigation_error = RuntimeError('navigation failed')
+    try:
+        manager.start('restored')
+        until(lambda: not manager.is_busy('restored'))
+        session = manager.get('restored')
+        assert session['state'] == 'error'
+        assert session['calls'] == 0
+        assert 'navigation failed' in session['error']
+        assert session['viewer_url']
+        assert not planner.entered.is_set()
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('after_failure', ['chrome-error://chromewebdata/', 'https://user-selected.test/'])
+def test_explicit_start_retries_failed_restore_but_preserves_user_navigation(tmp_path, after_failure):
+    seen_urls = []
+
+    class PagePlanner:
+        def decide(self, observation, goal, memories, history, messages=()):
+            seen_urls.append(observation['url'])
+            return Decision(outcome='done')
+
+    manager = recovered_manager(tmp_path, planner=PagePlanner())
+    desktop = manager._entries['restored'].desktop
+    navigate = desktop.navigate
+
+    def failing_navigation(url):
+        desktop.url = 'chrome-error://chromewebdata/'
+        raise RuntimeError('net::ERR_CONNECTION_REFUSED')
+
+    desktop.navigate = failing_navigation
+    try:
+        manager.check_restored_desktops()
+        assert 'ERR_CONNECTION_REFUSED' in manager.get('restored')['error']
+        desktop.url = after_failure
+        desktop.navigate = navigate
+        manager.check_restored_desktops()
+        assert desktop.navigations == []
+        manager.start('restored')
+        until(lambda: not manager.is_busy('restored'))
+        expected = 'http://host.docker.internal:8777/demos/targets/'
+        if after_failure.startswith('https://'):
+            expected = after_failure
+            assert desktop.navigations == []
+        else:
+            assert desktop.navigations == [expected]
+        assert seen_urls == [expected]
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize('operation', ['check', 'start', 'manual', 'pause', 'stop'])
+def test_deleting_desktop_blocks_recovery_and_new_workers(tmp_path, operation):
+    manager = recovered_manager(tmp_path, planner=Planner())
+    entry = manager._entries['restored']
+    destroying = threading.Event()
+    finish_destroy = threading.Event()
+    operation_finished = threading.Event()
+    errors = []
+
+    def destroy(handle):
+        destroying.set()
+        assert finish_destroy.wait(3)
+
+    def attempt_operation():
+        try:
+            if operation == 'check':
+                manager.check_restored_desktops()
+            else:
+                getattr(manager, operation)('restored')
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            operation_finished.set()
+
+    manager.runtime.destroy = destroy
+    deleting = threading.Thread(target=lambda: manager.delete('restored'))
+    attempting = threading.Thread(target=attempt_operation)
+    deleting.start()
+    try:
+        assert destroying.wait(2)
+        attempting.start()
+        assert operation_finished.wait(0.5)
+        assert entry.desktop.navigations == []
+        if operation != 'check':
+            assert len(errors) == 1 and isinstance(errors[0], ValueError)
+        else:
+            assert errors == []
+    finally:
+        finish_destroy.set()
+        deleting.join(3)
+        if attempting.ident is not None:
+            attempting.join(3)
+        if entry.worker:
+            entry.worker.join(3)
+    assert 'restored' not in manager._entries
+    assert manager.store.get_session('restored') is None
+
+
+@pytest.mark.parametrize('change', ['deleting', 'removed', 'replaced'])
+def test_queued_manual_actions_recheck_desktop_membership_and_deletion(tmp_path, change):
+    manager = recovered_manager(tmp_path)
+    entry = manager._entries['restored']
+    entry.data['state'] = 'manual'
+    attempting_lock = threading.Event()
+    allow_lock = threading.Event()
+    errors = []
+    original_lock = entry.actions_lock
+
+    class GatedLock:
+        def __enter__(self):
+            attempting_lock.set()
+            assert allow_lock.wait(3)
+            original_lock.acquire()
+
+        def __exit__(self, *args):
+            original_lock.release()
+
+    def send_actions():
+        try:
+            manager.manual_actions('restored', [Action(type='click', x=10, y=10)])
+        except Exception as exc:
+            errors.append(exc)
+
+    entry.actions_lock = GatedLock()
+    sending = threading.Thread(target=send_actions)
+    sending.start()
+    try:
+        assert attempting_lock.wait(2)
+        with manager.lock:
+            if change == 'deleting':
+                entry.deleting = True
+            else:
+                manager.store.delete_session('restored')
+                del manager._entries['restored']
+                if change == 'replaced':
+                    manager._entries['restored'] = object()
+        events_before = manager.store.events('restored')
+        allow_lock.set()
+        sending.join(3)
+        assert not sending.is_alive()
+        assert entry.desktop.inputs == []
+        assert len(errors) == 1 and isinstance(errors[0], ValueError)
+        assert manager.store.events('restored') == events_before
+    finally:
+        allow_lock.set()
+        sending.join(3)
+        entry.actions_lock = original_lock
+        entry.deleting = False
+        manager._entries.pop('restored', None)
 
 
 def test_restart_recovers_running_desktop_paused_and_releases_input(setup):

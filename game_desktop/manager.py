@@ -28,6 +28,9 @@ class Entry:
     elapsed: float = 0
     running_since: float | None = None
     active_planner: object = field(default=None, repr=False)
+    page_check_pending: bool = False
+    page_recovery_target: str = ''
+    deleting: bool = False
     actions_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -66,12 +69,58 @@ class SessionManager:
                     # Capture legacy run limits before the saved next-start budget can be edited.
                     entry.data.setdefault('active_budget', dict(entry.data['budget']))
                 entry.data.update(state=state, viewer_url=handle['viewer_url'], error='')
+                entry.page_check_pending = True
                 self._event(entry, 'restored', {'state': state})
         except Exception as exc:
             entry.desktop = None
             entry.data.update(state='error', error=str(exc)[:1000])
             self._event(entry, 'restore_error', {'error': entry.data['error']})
         self._save(entry)
+
+    def check_restored_desktops(self, sid=None):
+        """Defer recovered-page I/O until an API request, after the server is listening."""
+        with self.lock:
+            entries = [self._entry(sid)] if sid is not None else list(self._entries.values())
+            entries = [entry for entry in entries if entry.page_check_pending and not entry.deleting
+                       and not (entry.worker and entry.worker.is_alive())]
+        for entry in entries:
+            with entry.actions_lock:
+                with self.lock:
+                    if (self._entries.get(entry.data['id']) is not entry or entry.deleting or not entry.page_check_pending
+                            or (entry.worker and entry.worker.is_alive())):
+                        continue
+                    # One attempt per recovery. An explicit start can try again.
+                    entry.page_check_pending = False
+                try:
+                    self._observe_desktop(entry)
+                except Exception as exc:
+                    with self.lock:
+                        entry.data['error'] = ('Desktop page recovery failed: ' + str(exc))[:1000]
+                        self._event(entry, 'desktop_page_restore_error', {'error': entry.data['error']})
+                        self._save(entry)
+
+    def _observe_desktop(self, entry, generation=None):
+        """Caller holds actions_lock so blank-page recovery shares input serialization."""
+        with self.lock:
+            entry.page_check_pending = False
+        observation = entry.desktop.observe()
+        failed_recovery_page = (entry.page_recovery_target
+                                and observation.get('url') == 'chrome-error://chromewebdata/')
+        if observation.get('url') != 'about:blank' and not failed_recovery_page:
+            entry.page_recovery_target = ''
+            return observation
+        with self.lock:
+            if generation is not None and not self._current(entry, generation):
+                return observation
+        url = entry.page_recovery_target or self.desktop_url(entry.data['url'])
+        entry.page_recovery_target = url
+        entry.desktop.navigate(url)
+        observation = entry.desktop.observe()
+        if observation.get('url') in ('about:blank', 'chrome-error://chromewebdata/'):
+            raise RuntimeError('Desktop did not open the saved game URL')
+        entry.page_recovery_target = ''
+        self._event(entry, 'desktop_page_restored', {'url': url})
+        return observation
 
     def _entry(self, sid):
         if sid not in self._entries:
@@ -239,6 +288,8 @@ class SessionManager:
     def start(self, sid, budget=None, *, continuing=False):
         with self.lock:
             e = self._entry(sid)
+            if e.deleting:
+                raise ValueError('Desktop is being deleted')
             if e.worker and e.worker.is_alive():
                 raise ValueError('A worker is still finishing; wait before starting again')
             if not e.desktop or e.data['state'] in ('creating', 'running'):
@@ -295,7 +346,7 @@ class SessionManager:
                         outcome = 'budget'
                         break
                 with e.actions_lock:
-                    observation = e.desktop.observe()
+                    observation = self._observe_desktop(e, generation)
                 with self.lock:
                     if not self._current(e, generation):
                         return
@@ -429,6 +480,8 @@ class SessionManager:
     def _interrupt(self, sid, state, *, preserve_waiting=False):
         with self.lock:
             e = self._entry(sid)
+            if e.deleting:
+                raise ValueError('Desktop is being deleted')
             if preserve_waiting and e.data['state'] == 'waiting':
                 state = 'waiting'
             if state in ('paused', 'manual') and not e.desktop:
@@ -458,6 +511,8 @@ class SessionManager:
                 raise ValueError('Take manual control and wait for the pending worker to finish')
         with e.actions_lock:
             with self.lock:
+                if self._entries.get(sid) is not e or e.deleting:
+                    raise ValueError('Desktop is unavailable or being deleted')
                 if e.data['state'] != 'manual':
                     raise ValueError('Manual control ended')
             e.desktop.actions(actions)
@@ -475,13 +530,22 @@ class SessionManager:
         self.stop(sid)
         with self.lock:
             e = self._entry(sid)
-            if e.worker and e.worker.is_alive():
-                raise ValueError('Worker is finishing; delete again shortly')
-        if e.handle:
-            self.runtime.destroy(e.handle)
-        with self.lock:
-            self.store.delete_session(sid)
-            del self._entries[sid]
+        with e.actions_lock:
+            with self.lock:
+                if self._entries.get(sid) is not e:
+                    raise KeyError('Session not found')
+                if e.worker and e.worker.is_alive():
+                    raise ValueError('Worker is finishing; delete again shortly')
+                e.deleting = True
+            try:
+                if e.handle:
+                    self.runtime.destroy(e.handle)
+                with self.lock:
+                    self.store.delete_session(sid)
+                    del self._entries[sid]
+            finally:
+                with self.lock:
+                    e.deleting = False
 
     def shutdown(self):
         # Retain desktops and waiting state for recovery. Invalidate each worker
