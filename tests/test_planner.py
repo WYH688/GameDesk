@@ -468,6 +468,139 @@ def test_model_trace_redacts_configured_key_and_authorization_headers_from_each_
     assert 'status=denied' in trace['response_body']
 
 
+@pytest.mark.parametrize('headers', [
+    {'x-request-id': 'gateway-request-400', 'request-id': 'less-specific-request'},
+    {'request-id': 'gateway-request-400'},
+])
+def test_http_error_diagnostic_reports_provider_error_and_request_id_without_retry(monkeypatch, headers):
+    requests = []
+    sleeps = []
+    finished = []
+    body = json.dumps({'error': {'message': 'Upstream request failed', 'type': 'upstream_error'}})
+    monkeypatch.setattr('time.sleep', sleeps.append)
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(400, text=body, headers=headers)
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace(
+            {}, 'win', [], [], trace_started=lambda *args: 'trace-400',
+            trace_finished=lambda *args: finished.append(args),
+        )
+
+    expected = (
+        'Model API returned HTTP 400 (upstream_error): Upstream request failed '
+        '[request_id=gateway-request-400]'
+    )
+    assert str(raised.value) == expected
+    assert finished[-1] == ('trace-400', 'http_error', 400, body, expected)
+    assert len(requests) == 1 and sleeps == []
+
+
+def test_http_error_diagnostic_redacts_credentials_and_url_secrets_before_bounding():
+    secret = 'diagnostic  synthetic key'
+    bearer = 'synthetic-bearer-value'
+    basic = 'c3ludGhldGljLWJhc2lj'
+    detail = (
+        f'Upstream request failed; configured={secret}; Authorization: Bearer {bearer}; '
+        f'Basic {basic}; https://user:password@model.example/route?token=private#fragment; '
+        + 'x' * 1000
+    )
+    finished = []
+    response = httpx.Response(400, json={'error': {'type': 'upstream_error', 'message': detail}}, headers={
+        'x-request-id': f'req-{secret} https://user:password@model.example/id?token=private#fragment ' + 'r' * 1000,
+    })
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', secret,
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: response)),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace(
+            {}, 'win', [], [], trace_started=lambda *args: 'trace-400',
+            trace_finished=lambda *args: finished.append(args),
+        )
+
+    diagnostic = str(raised.value)
+    assert 'upstream_error' in diagnostic and 'Upstream request failed' in diagnostic
+    assert 'https://model.example/route' in diagnostic
+    assert '[request_id=' in diagnostic and len(diagnostic) <= 500
+    assert finished[-1][4] == diagnostic
+    for private_value in (secret, ' '.join(secret.split()), bearer, basic, 'Bearer', 'Basic',
+                          'user:', 'password', 'token=', 'private', 'fragment', '?', '#'):
+        assert private_value not in diagnostic
+
+
+@pytest.mark.parametrize('body', [
+    '<html>proxy error and internal details</html>', 'not-json', 'null', '[]',
+    '{}', '{"error":"proxy error"}', '{"error":[]}',
+    '{"error":{"type":[],"message":{}}}',
+    '{"error":{"type":"' + 'x' * 100 + '","message":"<html>internal details</html>"}}',
+    pytest.param('[' * 10000 + '0' + ']' * 10000, id='deeply-nested-json'),
+    pytest.param(json.dumps({'error': {'message': '<a' * 16000}}), id='unclosed-html-message'),
+])
+def test_http_error_diagnostic_ignores_unstructured_or_html_provider_details(body):
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(400, text=body))),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide({}, 'win', [], [])
+    assert str(raised.value) == 'Model API returned HTTP 400'
+
+
+def test_http_error_diagnostic_uses_provider_code_when_type_is_missing():
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+            400, json={'error': {'code': 'invalid_parameter', 'message': 'Unsupported parameter'}},
+        ))),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide({}, 'win', [], [])
+    assert str(raised.value) == 'Model API returned HTTP 400 (invalid_parameter): Unsupported parameter'
+
+
+def test_http_error_diagnostic_replaces_unpaired_surrogates_before_saving_trace(tmp_path):
+    body = json.dumps({'error': {'type': 'upstream_error', 'message': 'Upstream failed: ' + chr(0xD800)}})
+    store = MemoryStore(tmp_path / 'surrogate-http-error.db')
+    trace_ids = []
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(400, text=body))),
+    )
+    started = lambda model, endpoint, payload, screenshot: (
+        trace_ids.append(store.add_model_trace('s', model, endpoint, payload, screenshot)) or trace_ids[-1]
+    )
+    finished = lambda trace_id, status, http_status, response_body, error: store.finish_model_trace(
+        's', trace_id, status, http_status, response_body, error,
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace({}, 'win', [], [], trace_started=started, trace_finished=finished)
+    assert str(raised.value) == 'Model API returned HTTP 400 (upstream_error): Upstream failed: ?'
+    trace = store.get_model_trace('s', trace_ids[0])
+    assert trace['status'] == 'http_error' and trace['http_status'] == 400
+    assert trace['error'] == str(raised.value) and trace['response_body'] == body
+
+
+def test_http_error_diagnostic_redacts_url_credentials_before_replacing_surrogates():
+    message = ('Failed https://private-user:private-pass' + chr(0xD800)
+               + 'word@model.example/route?token=private-query#private-fragment')
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+            400, text=json.dumps({'error': {'message': message}}),
+        ))),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide({}, 'win', [], [])
+    assert str(raised.value) == 'Model API returned HTTP 400: Failed https://model.example/route'
+
+
 def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setattr('time.sleep', lambda delay: None)
     store = MemoryStore(tmp_path/'errors.db')

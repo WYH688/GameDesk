@@ -50,6 +50,8 @@ _AUTHORIZATION_HEADER = re.compile(
 )
 _TRANSPORT_CREDENTIAL = re.compile(r'\b(?:bearer|basic)\s+[^\s,;]+', re.IGNORECASE)
 _TRANSPORT_URL = re.compile(r'\b[a-z][a-z0-9+.-]*://[^\s<>"]+', re.IGNORECASE)
+_HTTP_ERROR_LABEL = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+_HTML_MARKUP = re.compile(r'<[!/?A-Za-z]')
 _RUN_SUMMARY = re.compile(
     r'^(Goal: .*\. Result: (?:budget|error|won|lost|done); steps=\d+; calls=\d+)\.(?:\s+.*)?$',
     re.DOTALL,
@@ -89,9 +91,8 @@ def _redact_trace_response(response_body, api_key):
     )
 
 
-def _safe_transport_diagnostic(exc, api_key):
-    """Retain a bounded transport reason without credentials or URL secrets."""
-    detail = str(exc)
+def _safe_diagnostic_detail(detail, api_key):
+    """Remove credentials and URL secrets before clipping diagnostic text."""
     if api_key:
         detail = detail.replace(api_key, '[REDACTED]')
     detail = ' '.join(detail.split())
@@ -111,11 +112,41 @@ def _safe_transport_diagnostic(exc, api_key):
         except ValueError:
             return '[REDACTED URL]' + suffix
 
-    detail = _TRANSPORT_URL.sub(safe_url, detail)
+    return _TRANSPORT_URL.sub(safe_url, detail).encode('utf-8', errors='replace').decode('utf-8')
+
+
+def _safe_transport_diagnostic(exc, api_key):
+    """Retain a bounded transport reason without credentials or URL secrets."""
+    detail = _safe_diagnostic_detail(str(exc), api_key)
     diagnostic = 'Network request failed (' + type(exc).__name__ + ')'
     if detail:
         diagnostic += ': ' + detail
     return diagnostic[:300]
+
+
+def _safe_http_diagnostic(response, api_key):
+    """Expose short structured provider errors without echoing arbitrary bodies."""
+    diagnostic = 'Model API returned HTTP ' + str(response.status_code)
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        data = None
+    error = data.get('error') if isinstance(data, dict) else None
+    if isinstance(error, dict):
+        for field in ('type', 'code'):
+            label = error.get(field)
+            if isinstance(label, str) and _HTTP_ERROR_LABEL.fullmatch(label):
+                diagnostic += ' (' + _safe_diagnostic_detail(label, api_key)[:64] + ')'
+                break
+        message = error.get('message')
+        if isinstance(message, str) and not _HTML_MARKUP.search(message):
+            detail = _safe_diagnostic_detail(message, api_key)[:200]
+            if detail:
+                diagnostic += ': ' + detail
+    request_id = response.headers.get('x-request-id') or response.headers.get('request-id')
+    if request_id and not _HTML_MARKUP.search(request_id):
+        diagnostic += ' [request_id=' + _safe_diagnostic_detail(request_id, api_key)[:128] + ']'
+    return diagnostic
 
 
 def _responses_output_text(data):
@@ -288,11 +319,12 @@ class ModelPlanner:
             'response_received', http_status=response.status_code, response_body=response_body,
         )
         if not 200 <= response.status_code < 300:
+            diagnostic = _safe_http_diagnostic(response, self.api_key)
             finish_trace(
                 'http_error', http_status=response.status_code, response_body=response_body,
-                error='Model API returned HTTP ' + str(response.status_code),
+                error=diagnostic,
             )
-            raise PlannerError('Model API returned HTTP ' + str(response.status_code))
+            raise PlannerError(diagnostic)
         try:
             data = response.json()
             output = _responses_output_text(data)
