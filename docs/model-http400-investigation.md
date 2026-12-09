@@ -1,8 +1,39 @@
 # 2048 模型 HTTP 400 排查（2026-12-09）
 
-## 结论与边界
+## 最新复核：轨迹 44–46（北京时间 19:27–19:39）
 
-本次 `2048 live verification` 在第 7 次模型调用失败，已执行 6 步。失败发生在模型服务返回 HTTP 响应时，尚未进入 JSON 决策解析或桌面动作执行。
+本节记录后续的新失败，下文保留轨迹 29 的历史调查。两次调查不能合并成同一次请求：轨迹 29 的末尾空格对照曾成功，最新轨迹 46 的同类对照仍失败，追加空格不是有效修复。
+
+生产数据库中，轨迹 44 在 19:27:58 完成并返回 HTTP 200；45 在 19:28:01 返回 HTTP 400、`upstream_error: Upstream request failed`；最新 46 在 19:31:02 返回 HTTP 400，响应为：
+
+```json
+{"error":{"message":"Invalid parameters. Please modify and try again.","type":"upstream_error"}}
+```
+
+独立只读复核确认，44、45、46 的模型、端点、developer 提示、消息结构与顶层字段一致，`max_output_tokens=2048`，均未发送 `text.format`。外层请求及内部上下文 JSON 严格解析通过，没有重复键、非有限数、非法控制字符或 Unicode surrogate；文本约 6.3–7.1 KB、上下文深度为 6，没有递归膨胀。三张截图均为合法的 1280×800 RGB8 PNG，CRC、zlib、扫描行、过滤器及文件终止检查通过。变化是正常的棋盘、滚动历史、消息状态与截图时间，没有找到具体的客户端参数错误。
+
+受控重放恢复数据库中独立保存的真实 PNG，只请求模型、不执行返回动作，不新增生产会话轨迹或调用计数：
+
+| 请求及北京时间 | 结果 | 服务商请求编号 |
+| --- | --- | --- |
+| 完全重放最新失败请求 46，19:36:42–19:37:15 | HTTP 400，`upstream_error`、`Invalid parameters. Please modify and try again.`，33.304 秒 | `62d937a2-a8bf-4cd3-94f5-fbc8a63b08a5` |
+| 完全重放此前成功请求 44，19:37:44–19:37:56 | HTTP 200，合法决策，12.069 秒；返回的 3 个动作未执行 | `1751416a-4c39-4717-8918-9ff958cab8d5`（响应头首项） |
+| 46，仅在 `input_text` 末尾追加一个 ASCII 空格，19:39:12–19:39:15 | HTTP 400，`upstream_error: Upstream request failed`，2.575 秒 | `d3baf591-9650-490a-a2f6-af0aa0f43386` |
+
+这说明网关或其上游在本轮实验中持续拒绝这组请求，同时仍能处理成功对照。`Invalid parameters` 是服务商返回的通用错误信息，未指出具体字段；目前不能据此确定实际无效参数，也不能声称已消除服务商故障。下一步需要服务商使用失败与成功请求编号查询内部拒绝原因。证据文件位于生产目录忽略版本控制的 `data/integration/http400/latest46-exact.json`、`latest44-control.json`、`latest46-space-control.json`，未保存明文密钥。
+
+### 本地补丁验证与当前部署状态
+
+- 诊断补丁 `853e227` 和可配置重试补丁 `79c0591` 已推送到 `codex/gamedesk-waiting-connectivity`。默认额外重试 3 次，HTTP 400 仅在明确返回 `error.type=upstream_error` 时允许有限重试；持续失败仍会在预算或重试上限结束。
+- 最新完整回归为 `465 passed, 1 warning in 67.12s`，警告为既有 Starlette/AnyIO 弃用提示；本次复核未再改动实现代码。
+- 用实际轨迹 46 在 `MockTransport` 与临时 `MemoryStore` 中重建：发送 payload 与存档逐字段一致、一次规划调用只发一次 POST，捕获的 400 被标记为 `retryable=True`，诊断保留错误类型、错误信息和请求编号，轨迹终结为 `http_error`。报告为隔离工作树的 `data/integration/latest-http400-contract-report.json`；此验证不调用真实模型或修改生产数据。
+- 生产数据库已通过 SQLite backup 备份为 `data/backups/pre-retry-activation-20261209T114059Z.sqlite3`，完整性检查为 `ok`；19:40:58 保存的会话、消息、记忆、轨迹及截图基线可供后续部署比对。两条会话均空闲，2048 为 `error`、1 次调用、0 步，targets 为 `manual`、2 次调用、0 步。
+- 用户已明确授权更新、重启和验证，但更新与重启命令被自动审批再次以 `blocked by policy` 拒绝，没有执行。随后只读确认生产 checkout 仍为 `main@30a309b`、工作区干净，8777 仍由原进程提供健康服务。因此诊断和重试补丁尚未在生产生效，不能将开发测试报告作为部署完成或上游错误恢复的证据。
+- 19:45:07 将当前数据库与上述备份进行只读逐表内容哈希比对，7 张业务表全部一致，包括 2 条会话、80 条消息、20 条会话记忆与 46 条模型轨迹；两库完整性检查均为 `ok`。报告为生产目录的 `data/integration/latest-http400-post-block-preservation.json`。
+
+## 历史调查：轨迹 29 的结论与边界
+
+此前 `2048 live verification` 的轨迹 29 在第 7 次模型调用失败，已执行 6 步。失败发生在模型服务返回 HTTP 响应时，尚未进入 JSON 决策解析或桌面动作执行。
 
 服务地址为 `https://api.aijws.com/v1/responses`，模型为 `gpt-6-astra`。失败轨迹为 29，原始响应是：
 
