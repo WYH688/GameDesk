@@ -57,6 +57,7 @@ def planner_from_settings(settings):
     return ModelPlanner(
         base_url=config['base_url'], model=config['model'], api_key=config['api_key'],
         timeout=config['request_timeout'], vision=config['vision'], json_mode=config['json_mode'],
+        max_retries=config['max_retries'],
     ) if config['api_key'] else None
 
 

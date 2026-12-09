@@ -9,9 +9,16 @@ from urllib.parse import urlsplit, urlunsplit
 from .desktop import DesktopClient
 from .memory import game_key
 from .planner import (
-    CONVERSATION_LIMIT, bounded_conversation, fetch_rules, planning_episode_content, planning_history,
+    CONVERSATION_LIMIT, PlannerError, bounded_conversation, fetch_rules, planning_episode_content, planning_history,
 )
 from .schemas import Action, ConversationMessageCreate, Decision, RunBudget, SessionCreate, validate_batch
+
+
+_MODEL_RETRY_DELAYS = (1, 2, 4, 8)
+
+
+class _PlanningInterrupted(Exception):
+    """A prepared model request was cancelled before submission."""
 
 
 def now():
@@ -32,6 +39,7 @@ class Entry:
     page_recovery_target: str = ''
     deleting: bool = False
     actions_lock: threading.Lock = field(default_factory=threading.Lock)
+    retry_cancel: threading.Event = field(default_factory=threading.Event, repr=False)
 
 
 class SessionManager:
@@ -312,6 +320,7 @@ class SessionManager:
                 e.elapsed = 0
             e.generation += 1
             generation = e.generation
+            e.retry_cancel.clear()
             e.data.update(state='running', error='', outcome='')
             self._save(e)
             recent = self.store.conversation_messages(sid, limit=1)
@@ -328,6 +337,40 @@ class SessionManager:
     def _current(self, e, generation):
         return e.generation == generation and e.data['state'] == 'running'
 
+    def _plan_decision(self, e, generation, deadline, planner, observation, memories, history, messages):
+        if callable(getattr(planner, 'decide_with_trace', None)):
+            trace_session_id = e.data['id']
+
+            def trace_started(model, endpoint, payload, screenshot_png):
+                trace_id = self.store.add_model_trace(
+                    trace_session_id, model, endpoint, payload, screenshot_png,
+                )
+                # Payload/trace preparation may take time. Check again at the
+                # submission boundary so an intervening pause or expired budget
+                # cancels this attempt without charging an unsent request.
+                with self.lock:
+                    current = self._current(e, generation)
+                    if not current or time.monotonic() >= deadline:
+                        e.data['calls'] -= 1
+                        self._save(e)
+                        reason = 'Run interrupted before submission' if not current else 'Run time budget expired before submission'
+                        self.store.finish_model_trace(trace_session_id, trace_id, 'cancelled', error=reason)
+                        raise _PlanningInterrupted()
+                return trace_id
+
+            def trace_finished(trace_id, status, http_status, response_body, error):
+                self.store.finish_model_trace(
+                    trace_session_id, trace_id, status, http_status, response_body, error,
+                )
+
+            decision = planner.decide_with_trace(
+                observation, e.data['goal'], memories, history, messages=messages,
+                trace_started=trace_started, trace_finished=trace_finished,
+            )
+        else:
+            decision = planner.decide(observation, e.data['goal'], memories, history, messages=messages)
+        return Decision.model_validate(decision)
+
     def _run(self, e, generation, budget, planner, message_boundary):
         started = time.monotonic()
         with self.lock:
@@ -337,6 +380,7 @@ class SessionManager:
         last = None
         claimed = []
         requeue_error = ''
+        max_retries = getattr(planner, 'max_retries', 0)
         try:
             while True:
                 with self.lock:
@@ -353,8 +397,6 @@ class SessionManager:
                     if time.monotonic() >= deadline:
                         outcome = 'budget'
                         break
-                    e.data['calls'] += 1
-                    self._save(e)
                     # Read recent context before claiming: a later arrival can only enter
                     # this cycle through the atomic claim, never a follow-up history read.
                     recent = self.store.conversation_messages(e.data['id'], limit=CONVERSATION_LIMIT)
@@ -373,26 +415,51 @@ class SessionManager:
                 memories = self._session_memories(e.data['id'], e.data['goal'])
                 history = planning_history(self.store.events(e.data['id'], limit=8))
                 self._event(e, 'observation', {k: observation.get(k) for k in ('url', 'title', 'text')})
-                if callable(getattr(planner, 'decide_with_trace', None)):
-                    trace_session_id = e.data['id']
-
-                    def trace_started(model, endpoint, payload, screenshot_png):
-                        return self.store.add_model_trace(
-                            trace_session_id, model, endpoint, payload, screenshot_png,
+                decision = None
+                for attempt in range(max_retries + 1):
+                    with self.lock:
+                        if not self._current(e, generation):
+                            return
+                        if e.data['calls'] >= budget.max_calls or time.monotonic() >= deadline:
+                            outcome = 'budget'
+                            break
+                        # The planner sends one request per attempt. Retries use
+                        # the same captured context and never execute actions.
+                        e.data['calls'] += 1
+                        self._save(e)
+                    try:
+                        decision = self._plan_decision(
+                            e, generation, deadline, planner, observation, memories, history, messages,
                         )
-
-                    def trace_finished(trace_id, status, http_status, response_body, error):
-                        self.store.finish_model_trace(
-                            trace_session_id, trace_id, status, http_status, response_body, error,
-                        )
-
-                    decision = planner.decide_with_trace(
-                        observation, e.data['goal'], memories, history, messages=messages,
-                        trace_started=trace_started, trace_finished=trace_finished,
-                    )
-                else:
-                    decision = planner.decide(observation, e.data['goal'], memories, history, messages=messages)
-                decision = Decision.model_validate(decision)
+                        break
+                    except _PlanningInterrupted:
+                        with self.lock:
+                            if not self._current(e, generation):
+                                return
+                            outcome = 'budget'
+                            break
+                    except PlannerError as exc:
+                        with self.lock:
+                            if not self._current(e, generation):
+                                return
+                            if not exc.retryable or attempt >= max_retries:
+                                raise
+                            if e.data['calls'] >= budget.max_calls or time.monotonic() >= deadline:
+                                outcome = 'budget'
+                                break
+                            delay = min(_MODEL_RETRY_DELAYS[min(attempt, len(_MODEL_RETRY_DELAYS) - 1)],
+                                        max(0, deadline - time.monotonic()))
+                            self._event(e, 'model_retry', {
+                                'retry': attempt + 1, 'max_retries': max_retries,
+                                'delay_seconds': delay, 'error': str(exc)[:1000],
+                            })
+                            self._assistant_message(
+                                e, f'模型请求失败，将重试 {attempt + 1}/{max_retries}（等待 {delay:g} 秒）。', 'progress',
+                            )
+                        # Pause/stop/manual/shutdown wake this wait immediately.
+                        e.retry_cancel.wait(delay)
+                if decision is None:
+                    break
                 with e.actions_lock:
                     with self.lock:
                         if not self._current(e, generation):
@@ -487,6 +554,7 @@ class SessionManager:
             if state in ('paused', 'manual') and not e.desktop:
                 raise ValueError('Desktop is not ready')
             e.generation += 1
+            e.retry_cancel.set()
             self._finish_clock(e)
             e.data['state'] = state
             self._event(e, state, {})

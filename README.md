@@ -35,13 +35,18 @@ docker build --tag virtual-game-agent:local .
   "model": "gpt-4.1",
   "vision": true,
   "json_mode": true,
-  "request_timeout": 90
+  "request_timeout": 90,
+  "max_retries": 3
 }
 ```
 
-点击工作台顶栏的「全局设置」可编辑 API 根地址、模型名、视觉开关、JSON 输出格式开关、请求超时和新会话预算默认值。仓库提供 `config.example.json` 作为配置示例；复制为 `config.json` 后可按所用的 OpenAI 兼容服务修改。`base_url` 必须是无内嵌凭据的 HTTP/HTTPS API 根地址。只填主机（如 `https://api.example.com`）时会请求标准 `/v1/responses`；包含 `/v1` 时也会请求 `/v1/responses`；结尾误带 `/v1/models` 时会自动按 `/v1` 处理；自定义代理前缀会追加 `/responses`。不要填写完整的 `/responses` 端点。模型名不能为空。超时单位为秒，范围为大于 0 且不超过 600。`vision=true` 时，每次决策会通过 Responses API 的 `input_image` 发送桌面 PNG，并同时发送页面可见文字。
+点击工作台顶栏的「全局设置」可编辑 API 根地址、模型名、视觉开关、JSON 输出格式开关、请求超时、模型重试次数和新会话预算默认值。仓库提供 `config.example.json` 作为配置示例；复制为 `config.json` 后可按所用的 OpenAI 兼容服务修改。`base_url` 必须是无内嵌凭据的 HTTP/HTTPS API 根地址。只填主机（如 `https://api.example.com`）时会请求标准 `/v1/responses`；包含 `/v1` 时也会请求 `/v1/responses`；结尾误带 `/v1/models` 时会自动按 `/v1` 处理；自定义代理前缀会追加 `/responses`。不要填写完整的 `/responses` 端点。模型名不能为空。超时单位为秒，范围为大于 0 且不超过 600。`vision=true` 时，每次决策会通过 Responses API 的 `input_image` 发送桌面 PNG，并同时发送页面可见文字。
 
-`json_mode` 默认为 `true`，会在请求中加入 `text.format.type="json_object"`。若服务商支持 Responses API，但拒绝这一输出格式参数，可在全局设置中关闭 JSON 输出格式，或保存 `"json_mode": false`。关闭后仅省略请求的 `text` 字段；提示仍要求 JSON，返回值仍必须通过本地 JSON、`Decision` 字段及动作批次校验，非法输出不会执行。GameDesk 不会收到 HTTP 400 后自动重试或切换格式；请根据服务商能力显式配置。
+`json_mode` 默认为 `true`，会在请求中加入 `text.format.type="json_object"`。若服务商支持 Responses API，但拒绝这一输出格式参数，可在全局设置中关闭 JSON 输出格式，或保存 `"json_mode": false`。关闭后仅省略请求的 `text` 字段；提示仍要求 JSON，返回值仍必须通过本地 JSON、`Decision` 字段及动作批次校验，非法输出不会执行。GameDesk 不会在失败后自动切换格式；请根据服务商能力显式配置。
+
+「模型重试次数」对应 `max_retries`，默认 3，范围为 0–10 的整数，0 关闭重试。例如设为 3 时，每次观察最多发出首次请求和 3 次重试，共 4 次请求。连接失败、超时、HTTP 408/409/429/5xx、HTTP 400 且 `error.type=upstream_error`、无效模型 JSON 或决策会按此上限重试；普通参数错误、密钥或权限错误直接提示。等待间隔依次为 1、2、4、8 秒，之后最多 8 秒。对话和活动中会显示重试进度。
+
+每次重试独立计入模型调用预算并保留轨迹，等待也计入运行时间；预算先耗尽时进入「等待指令」，重试上限先耗尽时保留错误和排队指令。暂停、停止、接管及关闭控制服务可立即中断重试等待，已经发出的请求仍等返回或超时，旧结果不执行。仅成功接受且通过校验的决策会执行一次动作。重试沿用该次观察、记忆和指令，不会修改请求格式或删减上下文；持续故障仍需修复网络或服务商问题。
 
 决策约束通过 Responses `input` 中的 `developer` 消息发送，目标、页面文字、截图、记忆与对话作为 `user` 任务资料发送。这样兼容部分不能正确应用顶层 `instructions` 的网关；模型返回的 JSON 仍须经过上述本地校验。
 
@@ -240,7 +245,7 @@ SQLite 按不可变的会话 ID 保存规则、用户笔记、模型策略与每
 | 找不到桌面镜像 | 运行 `.\setup.ps1` 或重新构建镜像 |
 | 模型返回 HTTP 错误 | 核对密钥、模型名、地址和余额，在「活动」中查看状态码 |
 | Responses API 返回 HTTP 400 `upstream_error` | 查看服务商返回的原始错误；若相同请求仅移除 `text.format` 后成功，关闭全局设置的 JSON 输出格式（`json_mode=false`），再显式开始新一轮 |
-| `Model API request failed (ConnectError)` | 在「活动」的模型调用详情查看已脱敏的 TLS/socket 原因，检查服务商、DNS 与代理连接。连接建立失败最多尝试 3 次，仍失败则保留错误和排队指令 |
+| `Model API request failed (ConnectError)` | 在「活动」的模型调用详情查看已脱敏的 TLS/socket 原因，检查服务商、DNS 与代理连接，并在全局设置配置模型重试次数 |
 | Responses API 返回 HTTP 404 | 检查服务商是否支持 `/responses`，API 根不要带 `/models`；GameDesk 会为主机根自动补 `/v1/responses` |
 | 模型返回非法决策 | 检查服务的图片、JSON 输出和模型参数支持 |
 | 页面加载失败 | 检查网络、网站限制和本地服务监听配置 |
@@ -249,7 +254,7 @@ SQLite 按不可变的会话 ID 保存规则、用户笔记、模型策略与每
 
 `docker ps --filter label=io.virtual-game-agent.managed=true` 列出本工具的桌面。使用 `docker logs <container-id>` 查看对应容器日志。完整的 `docker inspect` 包含桌面访问凭据，分享诊断时只提取必要字段。
 
-模型请求仅对连接建立阶段的 `httpx.ConnectError` 重试，间隔为 0.25 秒和 0.75 秒；这些尝试属于同一次决策、一次调用预算和一条模型轨迹。超时、HTTP 错误、非法 JSON 与决策校验失败均不自动重试。持续的 TLS/代理故障仍需修复对应网络路径；不要通过关闭证书校验处理。轨迹保留最多 300 字符的安全连接诊断，移除配置密钥、Bearer/Basic 凭据及 URL 用户信息、查询参数和片段；会话错误仍为简短通用提示。
+重试设置见上文「模型重试次数」。持续的 TLS/代理故障仍需修复对应网络路径；不要通过关闭证书校验处理。轨迹保留最多 300 字符的安全连接诊断，移除配置密钥、Bearer/Basic 凭据及 URL 用户信息、查询参数和片段；会话错误仍为简短通用提示。
 
 ## 适用范围
 

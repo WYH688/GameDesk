@@ -472,10 +472,11 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     assert key_response.json()['api_key_source'] == 'dpapi'
     assert manager.planner.api_key == 'replacement-fake-secret'
     assert manager.planner.json_mode is True
+    assert manager.planner.max_retries == 3
     previous = manager.planner
     response = client.patch('/api/settings', headers=headers, json={
         'base_url': 'https://model.test/v1', 'model': ' test-model ', 'vision': False,
-        'json_mode': False,
+        'json_mode': False, 'max_retries': 0,
         'request_timeout': 12, 'default_budget': {'max_calls': 2},
     })
     assert response.status_code == 200
@@ -484,6 +485,11 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     assert manager.planner.model == 'test-model' and manager.planner.vision is False
     assert manager.planner.timeout == 12
     assert manager.planner.json_mode is False
+    assert manager.planner.max_retries == 0
+    assert response.json()['max_retries'] == 0
+    assert response.json()['sources']['max_retries'] == 'config'
+    assert response.json()['read_only']['max_retries'] is False
+    assert json.loads(settings._config_path.read_text())['max_retries'] == 0
     assert response.json()['json_mode'] is False
     assert response.json()['sources']['json_mode'] == 'config'
     assert response.json()['read_only']['json_mode'] is False
@@ -506,6 +512,11 @@ def test_settings_public_patch_and_internal_planner_refresh(api):
     ('/api/settings', 'PATCH', {'vision': 'submitted-fake-secret'}),
     ('/api/settings', 'PATCH', {'json_mode': 'submitted-fake-secret'}),
     ('/api/settings', 'PATCH', {'json_mode': 0}),
+    ('/api/settings', 'PATCH', {'max_retries': 'submitted-fake-secret'}),
+    ('/api/settings', 'PATCH', {'max_retries': True}),
+    ('/api/settings', 'PATCH', {'max_retries': 1.5}),
+    ('/api/settings', 'PATCH', {'max_retries': -1}),
+    ('/api/settings', 'PATCH', {'max_retries': 11}),
     ('/api/settings', 'PATCH', {'default_budget': {'max_calls': 'submitted-fake-secret'}}),
     ('/api/settings', 'PATCH', ['submitted-fake-secret']),
     ('/api/settings/api-key', 'PUT', {'api_key': {'nested': 'submitted-fake-secret'}}),

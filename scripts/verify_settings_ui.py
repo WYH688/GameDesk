@@ -23,10 +23,10 @@ DEFAULT_BUDGET = {'max_steps': 47, 'max_calls': 23, 'max_seconds': 211}
 
 
 def public_settings():
-    fields = ('base_url', 'model', 'vision', 'request_timeout', 'default_budget')
+    fields = ('base_url', 'model', 'vision', 'json_mode', 'request_timeout', 'max_retries', 'default_budget')
     return {
         'base_url': 'https://fixture.example/v1', 'model': 'fixture-model',
-        'vision': True, 'request_timeout': 37,
+        'vision': True, 'json_mode': True, 'request_timeout': 37, 'max_retries': 3,
         'default_budget': deepcopy(DEFAULT_BUDGET),
         'sources': {name: 'config' for name in fields},
         'read_only': {name: False for name in fields},
@@ -244,13 +244,15 @@ def environment_settings(page, sandbox, report):
           'API key uses a separate non-nested form')
     page.locator('#settings-vision').uncheck()
     page.locator('#settings-timeout').fill('48.5')
+    page.locator('#settings-max-retries').fill('5')
     defaults = {'max_steps': 51, 'max_calls': 27, 'max_seconds': 223}
     fill_budget(page, 'settings-', defaults)
     page.locator('#settings-save').click()
     wait_writes(page, sandbox, 'PATCH', '/api/settings', 1)
     expect(page.locator('#settings-save')).to_be_enabled()
     payload = sandbox.matching('PATCH', '/api/settings')[-1][2]
-    check(report, payload == {'vision': False, 'request_timeout': 48.5, 'default_budget': defaults},
+    check(report, payload == {'vision': False, 'json_mode': True, 'request_timeout': 48.5,
+                              'max_retries': 5, 'default_budget': defaults},
           'Ordinary PATCH omits environment-controlled fields and all API key fields')
     check(report, not sandbox.matching('PUT', '/api/settings/api-key') and
           not sandbox.matching('DELETE', '/api/settings/api-key'),
@@ -432,6 +434,13 @@ def settings_validation(page, sandbox, report):
         check(report, not sandbox.matching('PATCH', '/api/settings'),
               'Client rejects ' + description + ' before a settings write')
     page.locator('#settings-timeout').fill('37')
+    for value in ('', '-1', '11', '1.5'):
+        page.locator('#settings-max-retries').fill(value)
+        page.locator('#settings-save').click()
+        page.wait_for_timeout(100)
+        check(report, not sandbox.matching('PATCH', '/api/settings'),
+              'Client rejects invalid retry count ' + repr(value) + ' before a settings write')
+    page.locator('#settings-max-retries').fill('3')
     page.locator('#settings-base-url').fill('https://user:pass@example.com/v1')
     page.locator('#settings-save').click()
     page.wait_for_timeout(100)

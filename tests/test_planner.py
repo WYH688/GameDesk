@@ -639,8 +639,28 @@ def test_model_trace_http_and_transport_errors_keep_safe_diagnostics(tmp_path, m
             assert 'api-key-secret' not in trace['error'] and 'Bearer' not in trace['error']
 
 
-@pytest.mark.parametrize('failed_connections', [1, 2])
-def test_connect_error_retries_until_model_response_succeeds(monkeypatch, failed_connections):
+def test_planner_error_preserves_message_and_defaults_to_non_retryable():
+    error = PlannerError('Missing configuration')
+    assert str(error) == 'Missing configuration' and error.retryable is False
+    error = PlannerError('Try again', retryable=True)
+    assert str(error) == 'Try again' and error.retryable is True
+
+
+@pytest.mark.parametrize('max_retries', [None, 0, 3, 5])
+def test_model_planner_exposes_manager_retry_limit(max_retries):
+    kwargs = {} if max_retries is None else {'max_retries': max_retries}
+    planner = ModelPlanner('https://model.example/v1', 'model', 'synthetic-key', **kwargs)
+    assert planner.max_retries == (3 if max_retries is None else max_retries)
+
+
+@pytest.mark.parametrize(('failure_type', 'retryable'), [
+    (httpx.ConnectError, True), (httpx.ReadError, True), (httpx.WriteError, True),
+    (httpx.RemoteProtocolError, True), (httpx.ConnectTimeout, True),
+    (httpx.ReadTimeout, True), (httpx.WriteTimeout, True), (httpx.PoolTimeout, True),
+    (httpx.ProxyError, True), (httpx.UnsupportedProtocol, False),
+    (httpx.LocalProtocolError, False), (httpx.TooManyRedirects, False),
+])
+def test_model_transport_failure_is_classified_after_one_request(monkeypatch, failure_type, retryable):
     requests = []
     sleeps = []
     started = []
@@ -649,9 +669,7 @@ def test_connect_error_retries_until_model_response_succeeds(monkeypatch, failed
 
     def handle(request):
         requests.append(request)
-        if len(requests) <= failed_connections:
-            raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]', request=request)
-        return httpx.Response(200, json=responses_body('{"outcome":"done"}'))
+        raise failure_type('Transport failed', request=request)
 
     def trace_started(*args):
         started.append(args)
@@ -661,50 +679,103 @@ def test_connect_error_retries_until_model_response_succeeds(monkeypatch, failed
         'https://model.example/v1', 'model', 'synthetic-key',
         client=httpx.Client(transport=httpx.MockTransport(handle)),
     )
-    result = planner.decide_with_trace(
-        {'text': ''}, 'win', [], [], trace_started=trace_started,
-        trace_finished=lambda *args: finished.append(args),
-    )
-
-    assert result.outcome == 'done'
-    assert len(requests) == failed_connections + 1
-    assert sleeps == [0.25, 0.75][:failed_connections]
-    assert len(started) == 1
-    assert [row[0] for row in finished] == ['single-decision', 'single-decision']
-    assert [row[1] for row in finished] == ['response_received', 'success']
-    assert all(row[2] == 200 for row in finished)
-    assert all(request.content == requests[0].content for request in requests)
-
-
-def test_connect_error_stops_after_three_attempts_for_one_decision(monkeypatch):
-    requests = []
-    sleeps = []
-    started = []
-    finished = []
-    monkeypatch.setattr('time.sleep', sleeps.append)
-
-    def handle(request):
-        requests.append(request)
-        raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]', request=request)
-
-    def trace_started(*args):
-        started.append(args)
-        return 'single-decision'
-
-    planner = ModelPlanner(
-        'https://model.example/v1', 'model', 'synthetic-key',
-        client=httpx.Client(transport=httpx.MockTransport(handle)),
-    )
-    with pytest.raises(PlannerError, match=r'^Model API request failed \(ConnectError\)$'):
+    with pytest.raises(PlannerError) as raised:
         planner.decide_with_trace(
             {'text': ''}, 'win', [], [], trace_started=trace_started,
             trace_finished=lambda *args: finished.append(args),
         )
 
-    assert len(requests) == 3
-    assert sleeps == [0.25, 0.75]
+    assert str(raised.value) == 'Model API request failed (' + failure_type.__name__ + ')'
+    assert raised.value.retryable is retryable
+    assert len(requests) == 1 and sleeps == []
     assert len(started) == len(finished) == 1
     assert finished[0][0:4] == ('single-decision', 'network_error', None, '')
+
+
+@pytest.mark.parametrize(('status', 'body', 'retryable'), [
+    (400, {'error': {'type': 'upstream_error', 'message': 'Upstream request failed'}}, True),
+    (400, {'error': {'type': 'invalid_request_error'}}, False),
+    (400, {'error': {'code': 'upstream_error'}}, False),
+    (400, {'error': {'type': 'upstream_error ' }}, False),
+    (400, {'error': 'upstream_error'}, False),
+    (400, ['upstream_error'], False),
+    (400, 'not JSON', False),
+    (400, '[' * 10000 + '0' + ']' * 10000, False),
+    (401, {'error': {'type': 'upstream_error'}}, False),
+    (403, {}, False), (404, {}, False), (302, {}, False), (422, {}, False),
+    (408, {}, True), (409, {}, True), (429, {}, True),
+    (500, {}, True), (502, {}, True), (503, {}, True), (504, {}, True), (599, {}, True),
+], ids=['upstream-400', 'invalid-request-400', 'code-only-400', 'wrong-type-400',
+        'error-string-400', 'array-400', 'not-json-400', 'deep-json-400',
+        'unauthorized', 'forbidden', 'not-found', 'redirect', 'unprocessable',
+        'request-timeout', 'conflict', 'rate-limit', 'server-error', 'bad-gateway',
+        'unavailable', 'gateway-timeout', 'other-server-error'])
+def test_model_http_failure_classification_preserves_trace_without_retry(status, body, retryable):
+    requests = []
+    finished = []
+    raw = body if isinstance(body, str) else json.dumps(body)
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status, text=raw)
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace(
+            {}, 'win', [], [], trace_started=lambda *args: 'trace',
+            trace_finished=lambda *args: finished.append(args),
+        )
+    assert raised.value.retryable is retryable
+    assert len(requests) == 1
+    assert finished[-1][0:4] == ('trace', 'http_error', status, raw)
+    assert finished[-1][4] == str(raised.value)
+
+
+@pytest.mark.parametrize('body', [
+    'not JSON', '[' * 10000 + '0' + ']' * 10000, '{}',
+    json.dumps(responses_body('not a JSON decision')),
+    json.dumps(responses_body('```')),
+    json.dumps(responses_body('[' * 10000 + '0' + ']' * 10000)),
+    json.dumps(responses_body('{"actions":[{"type":"shell"}]}')),
+    json.dumps(responses_body('x' * 60001)),
+], ids=['not-json', 'deep-response-json', 'missing-output', 'not-decision-json',
+        'malformed-fence', 'deep-decision-json', 'invalid-action', 'oversized-output'])
+def test_invalid_model_reply_is_retryable_without_executing_or_retrying(body):
+    requests = []
+    finished = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, text=body)
+
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', 'synthetic-key',
+        client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide_with_trace(
+            {}, 'win', [], [], trace_started=lambda *args: 'trace',
+            trace_finished=lambda *args: finished.append(args),
+        )
+    assert str(raised.value) == 'Model returned an invalid game decision'
+    assert raised.value.retryable is True and len(requests) == 1
+    assert finished[-1][1] in ('invalid_json', 'invalid_decision')
+    assert finished[-1][2:4] == (200, body)
+
+
+def test_missing_api_key_is_non_retryable_and_sends_no_request():
+    requests = []
+    planner = ModelPlanner(
+        'https://model.example/v1', 'model', '',
+        client=httpx.Client(transport=httpx.MockTransport(lambda request: requests.append(request))),
+    )
+    with pytest.raises(PlannerError) as raised:
+        planner.decide({}, 'win', [], [])
+    assert str(raised.value) == 'Model API key is not configured'
+    assert raised.value.retryable is False and requests == []
 
 
 @pytest.mark.parametrize('failure', [

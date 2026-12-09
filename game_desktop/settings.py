@@ -19,6 +19,7 @@ _DEFAULTS = {
     'vision': True,
     'json_mode': True,
     'request_timeout': 45,
+    'max_retries': 3,
     'default_budget': RunBudget().model_dump(),
 }
 _ENV_FIELDS = {'base_url': 'OPENAI_BASE_URL', 'model': 'OPENAI_MODEL'}
@@ -86,6 +87,10 @@ def _validate_field(field, value):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError()
             if not math.isfinite(value) or not 0 < value <= 600:
+                raise ValueError()
+            return value
+        if field == 'max_retries':
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
                 raise ValueError()
             return value
         if field == 'default_budget':

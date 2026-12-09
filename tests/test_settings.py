@@ -35,7 +35,7 @@ def test_public_is_an_allowlist_and_never_exposes_unrelated_secrets(tmp_path):
 
     assert result == store.public()
     assert set(result) == {
-        *DEFAULT_CONFIG, 'json_mode', 'default_budget', 'sources', 'read_only',
+        *DEFAULT_CONFIG, 'json_mode', 'max_retries', 'default_budget', 'sources', 'read_only',
         'has_api_key', 'api_key_source', 'key_read_only',
     }
     assert result['default_budget'] == DEFAULT_BUDGET
@@ -132,6 +132,9 @@ def test_updates_validate_normalize_and_preserve_unrelated_json(tmp_path):
     {'json_mode': 'secret-input'}, {'json_mode': 1}, {'json_mode': None},
     {'request_timeout': 0}, {'request_timeout': -1}, {'request_timeout': 601},
     {'request_timeout': float('nan')}, {'request_timeout': float('inf')},
+    {'max_retries': True}, {'max_retries': False}, {'max_retries': -1},
+    {'max_retries': 11}, {'max_retries': 3.0}, {'max_retries': 1.5},
+    {'max_retries': 'secret-input'}, {'max_retries': None},
     {'default_budget': {'max_steps': 0}}, {'default_budget': {'max_calls': True}},
     {'default_budget': {'max_seconds': 3601}}, {'default_budget': {'api_key': 'secret-input'}},
 ])
@@ -160,6 +163,7 @@ def test_default_values_when_config_is_absent(tmp_path):
     assert public['vision'] is True
     assert public['json_mode'] is True
     assert public['request_timeout'] == 45
+    assert public['max_retries'] == 3
     assert public['default_budget'] == DEFAULT_BUDGET
     assert set(public['sources'].values()) == {'default'}
 
@@ -180,6 +184,28 @@ def test_json_mode_false_persists_and_reloads_as_config(tmp_path):
 def test_invalid_json_mode_config_uses_safe_error(tmp_path):
     with pytest.raises(ValueError, match='Invalid settings value') as error:
         make_store(tmp_path, {**DEFAULT_CONFIG, 'json_mode': 'secret-input'})
+    assert 'secret-input' not in str(error.value)
+
+
+@pytest.mark.parametrize('value', [0, 3, 10])
+def test_max_retries_persists_and_reloads_as_config(tmp_path, value):
+    store = make_store(tmp_path)
+    assert store.public()['max_retries'] == 3
+    assert store.public()['sources']['max_retries'] == 'default'
+    public = store.update({'max_retries': value})
+    assert public['max_retries'] == value
+    assert public['sources']['max_retries'] == 'config'
+    assert public['read_only']['max_retries'] is False
+    assert store.runtime_config()['max_retries'] == value
+    assert json.loads((tmp_path / 'config.json').read_text())['max_retries'] == value
+    restored = SettingsStore(tmp_path / 'config.json', tmp_path / 'secret', environ={})
+    assert restored.public()['max_retries'] == value
+    assert restored.runtime_config()['max_retries'] == value
+
+
+def test_invalid_max_retries_config_uses_safe_error(tmp_path):
+    with pytest.raises(ValueError, match='Invalid settings value') as error:
+        make_store(tmp_path, {**DEFAULT_CONFIG, 'max_retries': 'secret-input'})
     assert 'secret-input' not in str(error.value)
 
 

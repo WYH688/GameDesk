@@ -58,10 +58,10 @@ def main():
         'budget': {'max_steps': 30, 'max_calls': 30, 'max_seconds': 300},
         'outcome': 'done', 'error': '',
     }
-    settings_fields = ('base_url', 'model', 'vision', 'json_mode', 'request_timeout', 'default_budget')
+    settings_fields = ('base_url', 'model', 'vision', 'json_mode', 'request_timeout', 'max_retries', 'default_budget')
     settings = {
         'base_url': 'https://fixture.example/v1', 'model': 'fixture-model',
-        'vision': True, 'json_mode': True, 'request_timeout': 45,
+        'vision': True, 'json_mode': True, 'request_timeout': 45, 'max_retries': 3,
         'default_budget': dict(session['budget']),
         'sources': {field: 'default' for field in settings_fields},
         'read_only': {field: False for field in settings_fields},

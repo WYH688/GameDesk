@@ -81,11 +81,15 @@ Agent 通过 HTTP 读取整张桌面截图并在同一桌面发送输入。noVNC
 
 决策字段 `thought` 保存简短评估，`rules` 保存新读到的玩法，`memory` 保存可复用经验，`outcome` 为 `continue`、`won`、`lost` 或 `done`，`actions` 为动作数组。
 
-模型调用使用 OpenAI Responses API：规划器向 `{base_url}/responses` 发送 `input`，首条 `developer` 消息承载决策约束，之后的 `user` 消息承载目标、观察、记忆和对话等任务资料；页面上下文为 `input_text`，截图为 `input_image`。不再使用顶层 `instructions`，以兼容不能正确应用该字段的网关。`json_mode` 默认开启，发送 `text.format.type=json_object`；配置关闭时省略整个 `text` 字段以兼容拒绝该参数的服务，仍要求输出 JSON 并执行相同的本地解析、`Decision` 和动作批次校验，不自动对 HTTP 400 重试或回退。只填主机根时自动使用标准 `/v1/responses`；若地址误带结尾 `/v1/models`，会按 `/v1` 处理；其他自定义代理路径保留并追加 `/responses`。GameDesk 不会回退到 Chat Completions。
+模型调用使用 OpenAI Responses API：规划器向 `{base_url}/responses` 发送 `input`，首条 `developer` 消息承载决策约束，之后的 `user` 消息承载目标、观察、记忆和对话等任务资料；页面上下文为 `input_text`，截图为 `input_image`。不再使用顶层 `instructions`，以兼容不能正确应用该字段的网关。`json_mode` 默认开启，发送 `text.format.type=json_object`；配置关闭时省略整个 `text` 字段以兼容拒绝该参数的服务，仍要求输出 JSON 并执行相同的本地解析、`Decision` 和动作批次校验，不自动改变请求格式。只填主机根时自动使用标准 `/v1/responses`；若地址误带结尾 `/v1/models`，会按 `/v1` 处理；其他自定义代理路径保留并追加 `/responses`。GameDesk 不会回退到 Chat Completions。
 
 响应任一 `message` 的 `phase` 值不为 `null` 时，只提取 `role=assistant` 且 `phase=final_answer` 消息中的 `output_text` 内容项，不读取可能混合旁白的顶层 `output_text`，也不把 `commentary` 当作决策。缺少最终回复或最终回复不合法时照常报错，不回退执行旁白。所有消息均无 phase 或其值为 `null` 时保留既有兼容行为：优先读取顶层 `output_text`，否则从 `output` 消息内容中提取文本。
 
-连接建立阶段的 `httpx.ConnectError` 最多重试两次，间隔 0.25 秒和 0.75 秒，共最多三次尝试；它们共用一次决策、一次调用预算和一条轨迹。超时、HTTP 响应错误、JSON 解析及决策校验错误不自动重试。最终网络错误的轨迹保留最多 300 字符的安全异常类型与 TLS/socket 原因，移除配置密钥、Bearer/Basic 凭据及 URL 用户信息、查询参数和片段；会话仍只显示通用错误。
+`max_retries` 是全局模型设置，默认 3，允许 0–10 的整数，表示首次失败后的额外尝试次数；0 禁用。规划器每次仅发一个 POST，用 `PlannerError.retryable` 标记网络传输失败（排除本地协议或不支持的协议错误）、HTTP 408/409/429/5xx、400 且原始 JSON `error.type` 精确等于 `upstream_error`，以及非法 JSON/决策。管理器对本次观察统一重试，等待 1、2、4、8 秒，之后最多 8 秒，不修改请求内容、不切换输出格式。其他错误直接结束本轮。
+
+每个尝试独立计入调用预算并写入独立轨迹，等待计入时间预算。每次请求前以及失败后均检查代号和预算；准备并保存轨迹之后再检查一次，若此时已暂停或超时，轨迹终结为 `cancelled`，尚未发送的请求不计调用。仍有重试额度但预算耗尽时正常进入等待指令。每个会话的取消 Event 在暂停、接管、停止或关闭服务时唤醒等待，禁止下一次请求。已发出的请求返回后仍需通过既有代号、时间和动作锁检查。每次观察只领取一次指导消息，重试沿用原快照，成功接受决策才消费，失败或中断重新排队；重试不执行游戏动作。每次新决策重新取得本轮配置的重试额度；运行及继续使用开始时捕获的规划器。
+
+`model_retry` 事件记录第几次重试、配置上限、等待秒数和安全错误摘要，对话写入不参与后续规划的进度消息。最终网络错误的轨迹保留最多 300 字符的安全异常类型与 TLS/socket 原因，移除配置密钥、Bearer/Basic 凭据及 URL 用户信息、查询参数和片段；会话仍只显示通用错误。
 
 HTTP 错误会在会话和模型轨迹错误中附上服务商 JSON `error.type`（或 `code`）、最多 200 字符的 `message` 及最多 128 字符的 `x-request-id`（或 `request-id`）。这些诊断同样移除密钥、Bearer/Basic 凭据及 URL 私密部分；非 JSON 或不符合错误对象结构的正文不会整段显示，HTML 消息也不回显。原始响应仍保存在模型轨迹中并按既有规则脱敏。`HTTP 400 (upstream_error)` 不能直接等同于请求格式错误，实测排查见 [2048 HTTP 400 记录](model-http400-investigation.md)。
 

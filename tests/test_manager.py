@@ -1291,10 +1291,10 @@ def test_guidance_during_expired_first_observation_starts_one_fresh_run(setup, m
                   if event['kind'] == 'completed') == ['budget', 'done']
 
 
-def test_connect_retries_use_one_run_call_and_one_trace(setup, monkeypatch):
+def test_connect_retries_count_each_run_call_and_trace(setup, monkeypatch):
     import httpx
     from game_desktop.planner import ModelPlanner
-    import game_desktop.planner as module
+    import game_desktop.manager as module
 
     manager, _, sid = setup
     attempts = []
@@ -1303,16 +1303,252 @@ def test_connect_retries_use_one_run_call_and_one_trace(setup, monkeypatch):
         if len(attempts) < 3:
             raise httpx.ConnectError('[SSL: UNEXPECTED_EOF_WHILE_READING]')
         return httpx.Response(200, json={'output_text': '{"outcome":"done","actions":[]}'})
-    monkeypatch.setattr(module.time, 'sleep', lambda delay: None)
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,), raising=False)
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', vision=False, client=client))
-        manager.start(sid, RunBudget(max_calls=1, max_seconds=10))
+        manager.start(sid, RunBudget(max_calls=3, max_seconds=10))
         until(lambda: not manager.is_busy(sid))
     assert attempts == ['/v1/responses'] * 3
     assert manager.get(sid)['state'] == 'waiting'
-    assert manager.get(sid)['calls'] == manager.get(sid)['steps'] == 1
+    assert manager.get(sid)['calls'] == 3
+    assert manager.get(sid)['steps'] == 1
     traces = manager.store.list_model_traces(sid)
-    assert len(traces) == 1 and traces[0]['status'] == 'success'
+    assert len(traces) == 3
+    assert sorted(row['status'] for row in traces) == ['network_error', 'network_error', 'success']
+
+
+@pytest.mark.parametrize('failure', ['upstream400', 'timeout', 'invalid_json', 'invalid_action'])
+def test_model_retry_recovers_without_replaying_actions_or_consuming_guidance_early(setup, monkeypatch, failure):
+    import json
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    message = manager.store.add_conversation_message(sid, 'user', 'Use the left path')
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        assert user_messages(manager, sid)[0]['status'] == 'processing'
+        assert manager._entries[sid].desktop.inputs == []
+        if len(requests) == 1:
+            if failure == 'upstream400':
+                return httpx.Response(400, json={'error': {'type': 'upstream_error', 'message': 'Unavailable'}})
+            if failure == 'timeout':
+                raise httpx.ReadTimeout('Timed out')
+            if failure == 'invalid_json':
+                return httpx.Response(200, text='broken JSON')
+            return httpx.Response(200, json={'output_text': '{"actions":[{"type":"shell"}]}'})
+        return httpx.Response(200, json={'output_text': '{"outcome":"done","actions":[{"type":"click","x":10,"y":20}]}'})
+
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        planner = ModelPlanner('https://model.test/v1', 'model', 'fake-key', vision=False, client=client)
+        planner.max_retries = 1
+        manager.update_planner(planner)
+        manager.start(sid, RunBudget(max_calls=5, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert session['state'] == 'waiting' and session['outcome'] == 'done'
+    assert session['error'] == ''
+    assert session['calls'] == 2 and session['steps'] == 1
+    assert requests[0] == requests[1]
+    assert len(manager._entries[sid].desktop.inputs) == 1
+    accepted = user_messages(manager, sid)[0]
+    assert accepted['id'] == message['id'] and accepted['status'] == 'processed'
+    assert len(manager.store.list_model_traces(sid)) == 2
+    retries = [row['payload'] for row in session['events'] if row['kind'] == 'model_retry']
+    assert len(retries) == 1 and retries[0]['retry'] == retries[0]['max_retries'] == 1
+    assert any('1/1' in row['content'] for row in manager.messages(sid) if row['role'] == 'assistant')
+
+
+@pytest.mark.parametrize('max_retries', [0, 1, 3])
+def test_retry_limit_is_additional_attempts_and_exhaustion_requeues_guidance(setup, monkeypatch, max_retries):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    manager.store.add_conversation_message(sid, 'user', 'Use the left path')
+    attempts = []
+    def handle(request):
+        attempts.append(request)
+        return httpx.Response(503, json={'error': {'type': 'upstream_error'}})
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        planner = ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client)
+        planner.max_retries = max_retries
+        manager.update_planner(planner)
+        manager.start(sid, RunBudget(max_calls=20, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert len(attempts) == session['calls'] == max_retries + 1
+    assert session['state'] == 'error' and '503' in session['error']
+    assert session['steps'] == 0 and manager._entries[sid].desktop.inputs == []
+    assert user_messages(manager, sid)[0]['status'] == 'queued'
+    assert len(manager.store.list_model_traces(sid)) == max_retries + 1
+
+
+def test_call_budget_takes_precedence_over_remaining_retries_without_restarting_old_guidance(setup, monkeypatch):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    manager.store.add_conversation_message(sid, 'user', 'Use the left path')
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(429))) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client))
+        manager.start(sid, RunBudget(max_calls=2, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert session['state'] == 'waiting' and session['outcome'] == 'budget'
+    assert session['calls'] == 2 and session['steps'] == 0
+    assert len(manager.store.list_model_traces(sid)) == 2
+    assert user_messages(manager, sid)[0]['status'] == 'queued'
+    assert sum(row['kind'] == 'model_retry' for row in session['events']) == 1
+
+
+@pytest.mark.parametrize('interrupt,state', [('pause', 'paused'), ('stop', 'stopped'), ('manual', 'manual'), ('shutdown', 'stopped')])
+def test_interrupt_wakes_retry_wait_and_prevents_another_request(setup, monkeypatch, interrupt, state):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    manager.store.add_conversation_message(sid, 'user', 'Use the left path')
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (30,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503))) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client))
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=60))
+        until(lambda: any(row['kind'] == 'model_retry' for row in manager.get(sid)['events'])
+              or not manager.is_busy(sid))
+        assert manager.get(sid)['state'] == 'running'
+        before = time.monotonic()
+        if interrupt == 'shutdown':
+            manager.shutdown()
+        else:
+            getattr(manager, interrupt)(sid)
+        until(lambda: not manager.is_busy(sid))
+        assert time.monotonic() - before < 1
+    session = manager.get(sid)
+    assert session['state'] == state and session['calls'] == 1
+    assert user_messages(manager, sid)[0]['status'] == 'queued'
+    assert manager._entries[sid].desktop.inputs == []
+
+
+def test_time_budget_expires_during_retry_wait_without_another_request(setup, monkeypatch):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (30,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503))) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client))
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=1))
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert session['state'] == 'waiting' and session['outcome'] == 'budget'
+    assert session['calls'] == 1 and session['steps'] == 0
+
+
+@pytest.mark.parametrize('status', [400, 401, 403, 404])
+def test_non_retryable_model_errors_fail_without_waiting(setup, monkeypatch, status):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (30,), raising=False)
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status, json={'error': {'type': 'invalid_request_error'}}))) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client))
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert session['state'] == 'error' and session['calls'] == 1
+    assert not any(row['kind'] == 'model_retry' for row in session['events'])
+
+
+def test_retry_allowance_resets_per_decision_and_running_round_keeps_settings_snapshot(setup, monkeypatch):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    requests = []
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,), raising=False)
+    def handle(request):
+        requests.append(request)
+        if len(requests) % 2:
+            manager.update_planner(replacement)
+            return httpx.Response(503)
+        outcome = 'done' if len(requests) == 4 else 'continue'
+        return httpx.Response(200, json={'output_text': '{"outcome":"' + outcome + '","actions":[{"type":"click","x":10,"y":20}]}'})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        original = ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client)
+        original.max_retries = 1
+        replacement = ModelPlanner('https://model.test/v1', 'replacement', 'fake-key', client=client)
+        replacement.max_retries = 0
+        manager.update_planner(original)
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+        session = manager.get(sid)
+        assert session['state'] == 'waiting' and session['outcome'] == 'done'
+        assert session['calls'] == 4 and session['steps'] == 2
+        assert len(manager._entries[sid].desktop.inputs) == 2
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=10))
+        until(lambda: not manager.is_busy(sid))
+    assert manager.get(sid)['state'] == 'error' and manager.get(sid)['calls'] == 1
+
+
+@pytest.mark.parametrize('interrupt', ['pause', 'budget'])
+def test_retry_prepared_before_interrupt_is_not_sent_after_trace_storage(setup, monkeypatch, interrupt):
+    import httpx
+    from game_desktop.planner import ModelPlanner
+    import game_desktop.manager as module
+
+    manager, _, sid = setup
+    manager.store.add_conversation_message(sid, 'user', 'Use the left path')
+    monkeypatch.setattr(module, '_MODEL_RETRY_DELAYS', (0,))
+    entered, gate = threading.Event(), threading.Event()
+    requests = []
+    original_trace = manager.store.add_model_trace
+    trace_count = [0]
+    real_clock, offset = time.monotonic, [0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: real_clock() + offset[0])
+    def blocked_trace(*args):
+        trace_id = original_trace(*args)
+        trace_count[0] += 1
+        if trace_count[0] == 2:
+            entered.set()
+            assert gate.wait(3)
+        return trace_id
+    monkeypatch.setattr(manager.store, 'add_model_trace', blocked_trace)
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(503)
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        manager.update_planner(ModelPlanner('https://model.test/v1', 'model', 'fake-key', client=client))
+        manager.start(sid, RunBudget(max_calls=10, max_seconds=10))
+        try:
+            assert entered.wait(2)
+            if interrupt == 'pause':
+                manager.pause(sid)
+            else:
+                offset[0] = 11
+        finally:
+            gate.set()
+        until(lambda: not manager.is_busy(sid))
+    session = manager.get(sid)
+    assert len(requests) == session['calls'] == 1
+    assert session['state'] == ('paused' if interrupt == 'pause' else 'waiting')
+    if interrupt == 'budget':
+        assert session['outcome'] == 'budget'
+    assert user_messages(manager, sid)[0]['status'] == 'queued'
+    assert manager._entries[sid].desktop.inputs == []
+    assert sorted(row['status'] for row in manager.store.list_model_traces(sid)) == ['cancelled', 'http_error']
 
 
 def test_guidance_arriving_during_request_waits_for_next_decision(setup):

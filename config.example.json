@@ -4,6 +4,7 @@
   "vision": true,
   "json_mode": true,
   "request_timeout": 45,
+  "max_retries": 3,
   "default_budget": {
     "max_steps": 30,
     "max_calls": 30,

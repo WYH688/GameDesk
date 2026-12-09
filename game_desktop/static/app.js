@@ -142,6 +142,7 @@ const settingsFieldIds = {
   base_url: "settings-base-url", model: "settings-model", vision: "settings-vision",
   json_mode: "settings-json-mode",
   request_timeout: "settings-timeout",
+  max_retries: "settings-max-retries",
 };
 
 function settingsFeedback(id, message, error = false) {
@@ -236,7 +237,7 @@ function ordinarySettingsValues() {
   for (const [field, id] of Object.entries(settingsFieldIds)) {
     if (settingsSnapshot.read_only?.[field]) continue;
     values[field] = (field === "vision" || field === "json_mode") ? ui(id).checked :
-      field === "request_timeout" ? Number(ui(id).value) : ui(id).value.trim();
+      field === "request_timeout" || field === "max_retries" ? Number(ui(id).value) : ui(id).value.trim();
   }
   if ("base_url" in values) {
     let valid = false;
@@ -250,6 +251,10 @@ function ordinarySettingsValues() {
   if ("request_timeout" in values && (!Number.isFinite(values.request_timeout) ||
       values.request_timeout <= 0 || values.request_timeout > 600)) {
     throw new Error("请求超时须大于 0 且不超过 600 秒。");
+  }
+  if ("max_retries" in values && (!ui("settings-max-retries").value.trim() ||
+      !Number.isInteger(values.max_retries) || values.max_retries < 0 || values.max_retries > 10)) {
+    throw new Error("模型重试次数必须是 0–10 的整数。");
   }
   if (!settingsSnapshot.read_only?.default_budget) values.default_budget = readBudget("settings-");
   return values;

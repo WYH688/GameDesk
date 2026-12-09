@@ -466,6 +466,11 @@
               <input id="settings-timeout" type="number" min="0" max="600" step="any" required aria-describedby="settings-timeout-hint" />
               <p id="settings-timeout-hint" class="field-hint">大于 0，最多 600 秒。</p>
             </div>
+            <div class="settings-field">
+              <div class="settings-label-row"><label for="settings-max-retries">模型重试次数</label><span id="settings-source-max-retries" class="settings-source">默认值</span></div>
+              <input id="settings-max-retries" type="number" min="0" max="10" step="1" required aria-describedby="settings-max-retries-hint" />
+              <p id="settings-max-retries-hint" class="field-hint">首次请求失败后最多重试的次数，默认 3 次；0 表示不重试。每次尝试均计入模型调用限额，保存后在新一轮运行生效。</p>
+            </div>
           </section>
           <fieldset class="settings-section budget-fieldset" aria-describedby="settings-budget-hint">
             <legend class="settings-label-row"><span>游戏默认值</span><span id="settings-source-default-budget" class="settings-source">默认值</span></legend>

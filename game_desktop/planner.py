@@ -5,7 +5,6 @@ import base64
 import binascii
 import json
 import re
-import time
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -15,7 +14,9 @@ from .schemas import Decision, web_url
 
 
 class PlannerError(RuntimeError):
-    pass
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def _responses_endpoint(base_url):
@@ -44,7 +45,6 @@ Do not invoke shells or use game-internal variables, hidden state, score manipul
 CONVERSATION_LIMIT = 20
 CONVERSATION_CHAR_LIMIT = 24000
 MESSAGE_CHAR_LIMIT = 6000
-_CONNECT_RETRY_DELAYS = (0.25, 0.75)
 _AUTHORIZATION_HEADER = re.compile(
     r'(\bauthorization\s*:\s*)(bearer|basic)([ \t]+)([^\s,;]+)', re.IGNORECASE,
 )
@@ -149,6 +149,19 @@ def _safe_http_diagnostic(response, api_key):
     return diagnostic
 
 
+def _retryable_http_failure(response):
+    if response.status_code in (408, 409, 429) or 500 <= response.status_code < 600:
+        return True
+    if response.status_code != 400:
+        return False
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        return False
+    error = data.get('error') if isinstance(data, dict) else None
+    return isinstance(error, dict) and error.get('type') == 'upstream_error'
+
+
 def _responses_output_text(data):
     """Extract assistant decision text from a Responses API result."""
     if not isinstance(data, dict):
@@ -236,13 +249,15 @@ def bounded_conversation(messages):
 
 
 class ModelPlanner:
-    def __init__(self, base_url, model, api_key, timeout=60, vision=True, client=None, *, json_mode=True):
+    def __init__(self, base_url, model, api_key, timeout=60, vision=True, client=None, *,
+                 json_mode=True, max_retries=3):
         self.base_url = web_url(base_url).rstrip('/')
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
         self.vision = vision
         self.json_mode = json_mode
+        self.max_retries = max_retries
         self.client = client or httpx.Client(timeout=timeout)
 
     def decide(self, observation, goal, memories, history, messages=()) -> Decision:
@@ -300,20 +315,18 @@ class ModelPlanner:
                 trace_finished(trace_id, status, http_status, response_body, error)
 
         try:
-            for attempt in range(len(_CONNECT_RETRY_DELAYS) + 1):
-                try:
-                    response = self.client.post(
-                        endpoint, json=payload,
-                        headers={'Authorization': 'Bearer ' + self.api_key}, timeout=self.timeout,
-                    )
-                    break
-                except httpx.ConnectError:
-                    if attempt == len(_CONNECT_RETRY_DELAYS):
-                        raise
-                    time.sleep(_CONNECT_RETRY_DELAYS[attempt])
+            response = self.client.post(
+                endpoint, json=payload,
+                headers={'Authorization': 'Bearer ' + self.api_key}, timeout=self.timeout,
+            )
         except httpx.HTTPError as exc:
             finish_trace('network_error', error=_safe_transport_diagnostic(exc, self.api_key))
-            raise PlannerError('Model API request failed (' + type(exc).__name__ + ')') from exc
+            retryable = isinstance(exc, httpx.TransportError) and not isinstance(
+                exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError),
+            )
+            raise PlannerError(
+                'Model API request failed (' + type(exc).__name__ + ')', retryable=retryable,
+            ) from exc
         response_body = _redact_trace_response(response.text, self.api_key)
         finish_trace(
             'response_received', http_status=response.status_code, response_body=response_body,
@@ -324,39 +337,39 @@ class ModelPlanner:
                 'http_error', http_status=response.status_code, response_body=response_body,
                 error=diagnostic,
             )
-            raise PlannerError(diagnostic)
+            raise PlannerError(diagnostic, retryable=_retryable_http_failure(response))
         try:
             data = response.json()
             output = _responses_output_text(data)
-        except (ValueError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             finish_trace(
                 'invalid_json', http_status=response.status_code, response_body=response_body,
                 error='Invalid JSON response',
             )
-            raise PlannerError('Model returned an invalid game decision') from exc
+            raise PlannerError('Model returned an invalid game decision', retryable=True) from exc
         except (KeyError, IndexError, TypeError) as exc:
             finish_trace(
                 'invalid_decision', http_status=response.status_code, response_body=response_body,
                 error='Invalid game decision',
             )
-            raise PlannerError('Model returned an invalid game decision') from exc
+            raise PlannerError('Model returned an invalid game decision', retryable=True) from exc
         if not isinstance(output, str) or len(output) > 60000:
             finish_trace(
                 'invalid_decision', http_status=response.status_code, response_body=response_body,
                 error='Invalid game decision',
             )
-            raise PlannerError('Model returned an invalid game decision')
+            raise PlannerError('Model returned an invalid game decision', retryable=True)
         output = output.strip()
-        if output.startswith('```') and output.endswith('```'):
+        if output.startswith('```') and output.endswith('```') and '\n' in output:
             output = output.split('\n', 1)[1].rsplit('```', 1)[0].strip()
         try:
             decision_json = json.loads(output)
-        except (ValueError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             finish_trace(
                 'invalid_json', http_status=response.status_code, response_body=response_body,
                 error='Invalid JSON response',
             )
-            raise PlannerError('Model returned an invalid game decision') from exc
+            raise PlannerError('Model returned an invalid game decision', retryable=True) from exc
         try:
             decision = Decision.model_validate(_normalize_observed_click_shapes(decision_json))
         except ValidationError as exc:
@@ -364,7 +377,7 @@ class ModelPlanner:
                 'invalid_decision', http_status=response.status_code, response_body=response_body,
                 error='Invalid game decision',
             )
-            raise PlannerError('Model returned an invalid game decision') from exc
+            raise PlannerError('Model returned an invalid game decision', retryable=True) from exc
         finish_trace('success', http_status=response.status_code, response_body=response_body)
         return decision
 
