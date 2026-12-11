@@ -289,15 +289,36 @@ label textarea {
   flex-direction: column;
   gap: 7px;
 }
+.session-row {
+  position: relative;
+  min-width: 0;
+}
 .session-item {
   width: 100%;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
-  padding: 13px 12px;
+  padding: 13px 65px 13px 12px;
   border-radius: 7px;
   position: relative;
   overflow: hidden;
+}
+.session-delete {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: 5px;
+  padding: 7px 5px;
+  font-size: 10px;
+  color: #946257;
+  background: transparent;
+}
+.session-delete:hover,
+.session-delete:focus-visible {
+  color: var(--red);
+  background: #f4e3dd;
 }
 .session-item:hover {
   background: #ecefe7;
@@ -641,8 +662,9 @@ label textarea {
   height: 66px;
   padding: 12px 17px 0;
   border-bottom: 1px solid var(--line);
-  gap: 22px;
+  gap: 14px;
   flex-shrink: 0;
+  overflow-x: auto;
 }
 .inspector-tabs button {
   background: transparent;
@@ -956,6 +978,138 @@ label textarea {
   padding: 14px 0;
   line-height: 1.8;
 }
+.learning-section {
+  margin-top: 20px;
+}
+.learning-section .panel-note {
+  margin-bottom: 6px;
+}
+.learning-state {
+  overflow-wrap: anywhere;
+  color: #586653;
+  font-size: 11px;
+}
+.learning-state:not(:empty) {
+  margin-top: 8px;
+}
+.learning-state.error {
+  color: var(--red);
+}
+.learning-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.learning-card,
+.learning-detail {
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--white);
+}
+.learning-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+.learning-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+}
+.learning-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: #4e5a49;
+  background: #edf0e9;
+  font-size: 10px;
+  font-weight: 600;
+}
+.learning-tag[data-status="verified"],
+.learning-tag[data-status="success"] {
+  color: #24573c;
+  background: var(--green-soft);
+}
+.learning-tag[data-status="candidate"],
+.learning-tag[data-status="uncertain"] {
+  color: #72541e;
+  background: #f6edd8;
+}
+.learning-tag[data-status="disputed"],
+.learning-tag[data-status="failure"] {
+  color: #873e36;
+  background: #f7e8e2;
+}
+.learning-card .quiet-button {
+  color: var(--green);
+}
+.learning-card button[data-learning-revoke] {
+  color: var(--red);
+}
+.learning-card button[aria-expanded="true"] {
+  background: var(--green-soft);
+}
+.learning-content {
+  margin-top: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.learning-meta {
+  color: #586653;
+  font-size: 11px;
+}
+.learning-detail {
+  margin-top: 10px;
+}
+.learning-detail h3 {
+  margin: 0;
+  font-size: 13px;
+}
+.learning-review {
+  margin: 8px 0;
+}
+.learning-review dt,
+.learning-observations figcaption {
+  font-size: 11px;
+  font-weight: 600;
+  color: #455644;
+}
+.learning-review dd {
+  margin: 0 0 6px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 12px;
+}
+.learning-observations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
+  gap: 8px;
+}
+.learning-observations figure {
+  min-width: 0;
+  margin: 0;
+}
+.learning-observations img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.learning-observations p {
+  white-space: pre-wrap;
+}
+.learning-detail > details {
+  margin-top: 8px;
+  font-size: 11px;
+}
 .model-traces-section {
   margin-top: 20px;
 }
@@ -1030,7 +1184,12 @@ label textarea {
   color: #9d4538;
   background: #f8eae6;
 }
+.trace-status-badge.pending {
+  color: #816a35;
+  background: #f5efdd;
+}
 .trace-summary-meta {
+  flex-wrap: wrap;
   justify-content: flex-start;
   color: #8e9985;
   font-size: 9px;
@@ -1068,6 +1227,32 @@ label textarea {
   color: #84917c;
   font-size: 9px;
   overflow-wrap: anywhere;
+}
+.trace-metadata,
+.trace-content-note {
+  margin: 0 0 7px;
+  color: #84917c;
+  font-size: 10px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.trace-request-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px 12px;
+}
+.trace-image-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: #697864;
+}
+.trace-image-option input {
+  width: auto;
+  margin: 0;
 }
 .trace-error {
   margin: 0 0 11px;
@@ -1660,10 +1845,13 @@ dialog::backdrop {
     overflow: auto;
     padding-bottom: 2px;
   }
+  .session-row {
+    flex: 0 0 190px;
+  }
   .session-item {
     min-width: 160px;
     max-width: 190px;
-    padding: 9px 12px;
+    padding: 9px 65px 9px 12px;
   }
   .session-item small {
     margin-top: 3px;

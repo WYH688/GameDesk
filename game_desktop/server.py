@@ -226,6 +226,56 @@ def create_app(manager=None, *, settings=None):
         manager.check_restored_desktops(sid)
         return manager.get(sid)
 
+    @app.get('/api/sessions/{sid}/learning')
+    def learning_records(sid: str):
+        with manager.lock:
+            session = manager.get(sid, details=False)
+            learning = manager.store.learning.list_session(sid)
+            own = {row['id'] for row in learning['experiences']}
+            shared = manager.store.learning.recall(
+                sid, session['game_id'], session.get('learning_scope', ''), query=session['goal'], limit=8,
+            )
+            learning['experiences'] = [
+                {**row, 'owned': row['session_id'] == sid}
+                for row in [*learning['experiences'], *(row for row in shared if row['id'] not in own)]
+            ]
+            learning['learning_scope'] = session.get('learning_scope', '')
+            return learning
+
+    def owned_learning_transition(sid, transition_id):
+        with manager.lock:
+            manager.get(sid, details=False)
+            transition = manager.store.learning.get_transition(sid, transition_id)
+        if transition is None:
+            raise HTTPException(404, 'Learning transition not found for this session')
+        return transition
+
+    @app.get('/api/sessions/{sid}/learning/transitions/{transition_id}')
+    def learning_transition(sid: str, transition_id: int):
+        transition = owned_learning_transition(sid, transition_id)
+        for side in ('before', 'after'):
+            transition['has_' + side + '_image'] = bool(transition.pop(side + '_png', b''))
+        return transition
+
+    @app.get('/api/sessions/{sid}/learning/transitions/{transition_id}/screenshots/{side}')
+    def learning_screenshot(sid: str, transition_id: int, side: str):
+        if side not in ('before', 'after'):
+            raise HTTPException(404, 'Learning screenshot not found')
+        transition = owned_learning_transition(sid, transition_id)
+        image = transition.get(side + '_png')
+        if not image:
+            raise HTTPException(404, 'Learning screenshot not available')
+        return Response(image, media_type='image/png')
+
+    @app.delete('/api/sessions/{sid}/learning/experiences/{experience_id}', status_code=204)
+    def revoke_experience(sid: str, experience_id: int):
+        with manager.lock:
+            manager.get(sid, details=False)
+            revoked = manager.store.learning.revoke(sid, experience_id)
+        if not revoked:
+            raise HTTPException(404, 'Experience not found for this session')
+        return Response(status_code=204)
+
     @app.get('/api/sessions/{sid}/messages')
     def messages(sid: str):
         return manager.messages(sid)
@@ -248,7 +298,18 @@ def create_app(manager=None, *, settings=None):
     def model_trace(sid: str, trace_id: int):
         trace = owned_model_trace(sid, trace_id)
         trace.pop('screenshot_png')
+        for image in trace.get('request_images', []):
+            image['url'] = f"/api/sessions/{sid}/traces/{trace_id}/images/{image['index']}"
         return trace
+
+    @app.get('/api/sessions/{sid}/traces/{trace_id}/images/{image_index}')
+    def model_trace_image(sid: str, trace_id: int, image_index: int):
+        with manager.lock:
+            manager.get(sid, details=False)
+            image = manager.store.get_model_trace_image(sid, trace_id, image_index)
+        if image is None:
+            raise HTTPException(404, 'Model trace image not found for this session')
+        return Response(image['image_bytes'], media_type=image['media_type'])
 
     @app.get('/api/sessions/{sid}/traces/{trace_id}/screenshot')
     def model_trace_screenshot(sid: str, trace_id: int):

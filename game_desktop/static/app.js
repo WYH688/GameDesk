@@ -49,11 +49,20 @@ let detailGeneration = 0;
 let selectionGeneration = 0;
 let traceSummaryGeneration = 0;
 let traceDetailGeneration = 0;
+let traceImageGeneration = 0;
 let traceSummaryRequest = null;
+let traceDetailRequest = null;
 let traceSummariesSession = "";
 let traceSummaries = [];
 let selectedTraceId = "";
+let traceListSignature = "";
 const traceDetails = new Map();
+const learningExperienceNames = { candidate: "候选", verified: "已验证", disputed: "有反例", revoked: "已停用" };
+const learningExecutionNames = { executed: "已执行", error: "执行出错", interrupted: "已中断" };
+const learningResultNames = { success: "成功", failure: "失败", uncertain: "不确定" };
+const learningFailureNames = { strategy: "策略", execution: "执行", environment: "环境", unknown: "未知" };
+const learningRevocations = new Set();
+let learningState = { sessionId: selectedId, data: null, request: null, detail: null };
 let noticeTimer;
 let screenshotTimer;
 let visibleMemories = [];
@@ -73,6 +82,8 @@ const defaultBudget = { max_steps: 30, max_calls: 30, max_seconds: 300 };
 const budgetFields = ["max_steps", "max_calls", "max_seconds"];
 const budgetDrafts = new Map();
 const pendingActions = new Map();
+const pendingDeletes = new Set();
+let sessionListRevision = 0;
 let renderedBudgetSession = "";
 let modelConfigured = true;
 let healthGeneration = 0;
@@ -365,6 +376,7 @@ function selectSession(sessionId) {
   traceSummariesSession = "";
   traceSummaries = [];
   selectedTraceId = "";
+  traceListSignature = "";
   traceDetails.clear();
   current = null;
   visibleMemories = [];
@@ -382,6 +394,7 @@ function selectSession(sessionId) {
   ui("trace-list").replaceChildren();
   ui("trace-load-state").textContent = "";
   renderTraceDetail(null);
+  resetLearning(sessionId);
   ui("memory-count").textContent = "0";
   renderedMessageSignature = "";
   renderMessages(conversationCache.get(sessionId) || []);
@@ -595,7 +608,7 @@ function renderSessions() {
     ? sessions
         .map(
           (session) =>
-            `<button type="button" class="session-item ${session.id === selectedId ? "active" : ""}" data-session="${escapeHtml(session.id)}" aria-current="${session.id === selectedId ? "true" : "false"}"><span class="session-item-title"><i class="status-dot ${escapeHtml(session.state)}"></i><span>${escapeHtml(sessionLabel(session))}</span></span><small>${escapeHtml(stateNames[session.state] || session.state)} · ${escapeHtml(session.url)}</small></button>`,
+            `<div class="session-row"><button type="button" class="session-item ${session.id === selectedId ? "active" : ""}" data-session="${escapeHtml(session.id)}" aria-current="${session.id === selectedId ? "true" : "false"}"><span class="session-item-title"><i class="status-dot ${escapeHtml(session.state)}"></i><span>${escapeHtml(sessionLabel(session))}</span></span><small>${escapeHtml(stateNames[session.state] || session.state)} · ${escapeHtml(session.url)}</small></button><button type="button" class="session-delete" data-session-delete="${escapeHtml(session.id)}" aria-label="删除「${escapeHtml(sessionLabel(session))}」" title="删除游戏对话" ${session.state === "creating" || pendingDeletes.has(session.id) ? "disabled" : ""}>${pendingDeletes.has(session.id) ? "删除中…" : "删除"}</button></div>`,
         )
         .join("")
     : '<p class="sidebar-empty">还没有游戏桌面</p>';
@@ -669,7 +682,9 @@ function renderSession(session) {
   ui("session-state").textContent = stateNames[session.state] || session.state;
   ui("session-state").className = `state-label ${session.state}`;
   ui("session-error").hidden = !session.error;
-  ui("session-error").textContent = session.error || "";
+  ui("session-error").textContent = session.error === "Model API request failed (ReadTimeout)"
+    ? "等待模型响应超时（ReadTimeout）。请检查模型服务状态，或在「全局设置」中增加「请求超时」并保存，然后点击「开始 Agent」重新运行。"
+    : session.error || "";
   ui("goal-text").textContent = session.goal || "尚未设置目标";
   const running = session.state === "running";
   const resumable = ["paused", "manual"].includes(session.state);
@@ -686,7 +701,7 @@ function renderSession(session) {
   ui("stop-agent").disabled = actions.has("stop");
   ui("manual-control").hidden = session.state === "manual";
   ui("manual-control").disabled = session.state === "creating" || actions.has("manual");
-  ui("delete-session").disabled = session.state === "creating";
+  ui("delete-session").disabled = session.state === "creating" || pendingDeletes.has(session.id);
   renderBudget(session);
   const budget = session.active_budget || session.budget || session.run_budget || defaultBudget;
   ui("steps-metric").innerHTML =
@@ -842,6 +857,10 @@ function tracePanelSelected() {
 
 function renderTraceList(traces) {
   const list = ui("trace-list");
+  const signature = JSON.stringify([selectedTraceId, traces]);
+  if (signature === traceListSignature) return;
+  traceListSignature = signature;
+  const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.traceId : "";
   const fragment = document.createDocumentFragment();
   if (!traces.length) {
     const empty = document.createElement("li");
@@ -851,7 +870,7 @@ function renderTraceList(traces) {
     list.replaceChildren(fragment);
     return;
   }
-  for (const trace of traces) {
+  for (const [index, trace] of traces.entries()) {
     const item = document.createElement("li");
     item.className = "trace-item";
     const button = document.createElement("button");
@@ -865,9 +884,11 @@ function renderTraceList(traces) {
     heading.className = "trace-summary-heading";
     const model = document.createElement("strong");
     model.className = "trace-model";
-    model.textContent = String(trace.model || "模型调用");
+    model.textContent = `第 ${index + 1} 次 · #${trace.id} · ${trace.model || "模型调用"}`;
     const status = document.createElement("span");
-    status.className = `trace-status-badge ${trace.status === "success" ? "success" : "failure"}`;
+    const statusClass = trace.status === "success" ? "success"
+      : ["pending", "response_received"].includes(trace.status) ? "pending" : "failure";
+    status.className = `trace-status-badge ${statusClass}`;
     status.textContent = String(trace.status || "pending");
     heading.append(model, status);
 
@@ -893,6 +914,10 @@ function renderTraceList(traces) {
     fragment.append(item);
   }
   list.replaceChildren(fragment);
+  if (focusedId) {
+    const focused = [...list.querySelectorAll("[data-trace-id]")].find((button) => button.dataset.traceId === focusedId);
+    focused?.focus({ preventScroll: true });
+  }
 }
 
 function renderTraceDetail(trace, loading = false) {
@@ -900,6 +925,11 @@ function renderTraceDetail(trace, loading = false) {
   panel.hidden = !trace && !loading;
   const image = ui("trace-screenshot");
   if (!trace) {
+    traceImageGeneration += 1;
+    delete panel.dataset.selectedTrace;
+    ui("trace-include-image").checked = false;
+    ui("trace-include-image").disabled = true;
+    ui("trace-image-state").textContent = "";
     image.hidden = true;
     image.removeAttribute("src");
     ui("trace-status").textContent = loading ? "正在加载调用详情…" : "";
@@ -907,24 +937,127 @@ function renderTraceDetail(trace, loading = false) {
     ui("trace-error").textContent = "";
     ui("trace-request").textContent = "";
     ui("trace-response").textContent = "";
+    ui("trace-response-state").hidden = true;
+    ui("trace-response-state").textContent = "";
+    ui("trace-metadata").textContent = "";
     return;
   }
 
+  if (panel.dataset.selectedTrace !== String(trace.id)) ui("trace-include-image").checked = false;
+  panel.dataset.selectedTrace = String(trace.id);
   const status = String(trace.status || "pending");
   const httpStatus = trace.http_status === null || trace.http_status === undefined
     ? "" : ` · HTTP ${trace.http_status}`;
   const timestamp = String(trace.created_at || trace.timestamp || "");
   ui("trace-status").textContent = `${status}${httpStatus}${timestamp ? ` · ${timestamp}` : ""}`;
+  ui("trace-metadata").textContent = [
+    `调用 #${trace.id}`,
+    trace.endpoint || "",
+    trace.completed_at ? `完成：${trace.completed_at}` : "",
+  ].filter(Boolean).join(" · ");
   const error = trace.error ? String(trace.error) : "";
   ui("trace-error").textContent = error;
   ui("trace-error").hidden = !error;
-  const request = trace.request_json ?? trace.request ?? {};
-  ui("trace-request").textContent = typeof request === "string"
-    ? request : JSON.stringify(request, null, 2);
-  ui("trace-response").textContent = String(trace.response_body ?? trace.raw_response ?? "");
+  void renderTraceRequest(trace);
+  const response = String(trace.response_body ?? trace.raw_response ?? "");
+  ui("trace-response").textContent = response;
+  ui("trace-response-state").hidden = response.length > 0;
+  ui("trace-response-state").textContent = response.length > 0 ? ""
+    : status === "pending" ? "等待模型返回；收到后会自动更新。"
+      : status === "network_error" ? "本次请求未收到模型响应正文，请查看上方错误。"
+        : "模型返回的响应正文为空。";
   image.alt = `模型调用 ${trace.id} 的游戏截图`;
-  image.src = `/api/sessions/${encodeURIComponent(trace.session_id || selectedId)}/traces/${encodeURIComponent(trace.id)}/screenshot`;
+  const screenshot = traceScreenshotUrl(trace);
+  if (image.getAttribute("src") !== screenshot) image.src = screenshot;
   image.hidden = false;
+}
+
+function traceResourceUrl(trace) {
+  return `/api/sessions/${encodeURIComponent(trace.session_id || selectedId)}/traces/${encodeURIComponent(trace.id)}`;
+}
+
+function traceScreenshotUrl(trace) {
+  return `${traceResourceUrl(trace)}/screenshot`;
+}
+
+const traceLegacyImageMarker = "[image data stored separately]";
+const traceImageMarker = /^\[image data stored separately(?::\d+)?\]$/;
+
+function replaceTraceImageReferences(value, replace) {
+  const visit = (item) => {
+    if (Array.isArray(item)) return item.map(visit);
+    if (!item || typeof item !== "object") return item;
+    const copy = Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child)]));
+    if (item.type === "input_image" && typeof item.image_url === "string" && traceImageMarker.test(item.image_url)) {
+      copy.image_url = replace(item.image_url);
+    } else if (item.type === "image_url" && typeof item.image_url?.url === "string" && traceImageMarker.test(item.image_url.url)) {
+      copy.image_url.url = replace(item.image_url.url);
+    }
+    return copy;
+  };
+  return visit(value);
+}
+
+async function fetchTraceImageDataUrl(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const blob = await response.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("图片读取失败"));
+    reader.onabort = () => reject(new Error("图片读取已取消"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function renderTraceRequest(trace) {
+  const generation = ++traceImageGeneration;
+  const detail = traceDetailGeneration;
+  const selection = selectionGeneration;
+  const sessionId = selectedId;
+  const request = trace.request_json ?? trace.request ?? {};
+  ui("trace-request").textContent = typeof request === "string" ? request : JSON.stringify(request, null, 2);
+  ui("trace-image-state").textContent = "";
+  let parsed;
+  try { parsed = typeof request === "string" ? JSON.parse(request) : request; }
+  catch { parsed = null; }
+  const markers = new Set();
+  replaceTraceImageReferences(parsed, (marker) => {
+    markers.add(marker);
+    return marker;
+  });
+  ui("trace-include-image").disabled = markers.size === 0;
+  if (!ui("trace-include-image").checked || ui("trace-include-image").disabled) return;
+  const isCurrent = () => generation === traceImageGeneration && detail === traceDetailGeneration &&
+    selection === selectionGeneration && sessionId === selectedId &&
+    selectedTraceId === String(trace.id) && tracePanelSelected() && ui("trace-include-image").checked;
+  ui("trace-image-state").textContent = "正在加载图片 Base64…";
+  try {
+    const imageUrls = new Map([[traceLegacyImageMarker, traceScreenshotUrl(trace)]]);
+    for (const image of trace.request_images || []) {
+      if (Number.isInteger(image.index) && image.index >= 0 &&
+          image.marker === `[image data stored separately:${image.index}]` &&
+          image.url === `${traceResourceUrl(trace)}/images/${image.index}`) {
+        imageUrls.set(image.marker, image.url);
+      }
+    }
+    const entries = [...markers].map((marker) => {
+      const url = imageUrls.get(marker);
+      if (!url) throw new Error(`找不到图片记录 ${marker}`);
+      return [marker, url];
+    });
+    const images = new Map(await Promise.all(entries.map(async ([marker, url]) =>
+      [marker, await fetchTraceImageDataUrl(url)],
+    )));
+    if (!isCurrent()) return;
+    const restored = replaceTraceImageReferences(parsed, (marker) => images.get(marker));
+    ui("trace-request").textContent = JSON.stringify(restored, null, 2);
+    ui("trace-image-state").textContent = "已显示完整图片 Base64。";
+  } catch (error) {
+    if (!isCurrent()) return;
+    ui("trace-image-state").textContent = `图片 Base64 加载失败：${error.message}。取消勾选后可重试。`;
+  }
 }
 
 async function loadModelTraces(sessionId, { force = false } = {}) {
@@ -941,12 +1074,21 @@ async function loadModelTraces(sessionId, { force = false } = {}) {
       const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/traces`);
       if (generation !== traceSummaryGeneration || selection !== selectionGeneration ||
           sessionId !== selectedId || !tracePanelSelected()) return;
+      const previous = new Map(traceSummaries.map((trace) => [String(trace.id), JSON.stringify(trace)]));
       traceSummaries = asList(data, "traces").slice().sort((left, right) => {
         const leftTime = new Date(left.created_at || left.timestamp || 0).getTime() || 0;
         const rightTime = new Date(right.created_at || right.timestamp || 0).getTime() || 0;
         return leftTime - rightTime || Number(left.id || 0) - Number(right.id || 0);
       });
       traceSummariesSession = sessionId;
+      let selectedChanged = false;
+      for (const trace of traceSummaries) {
+        const id = String(trace.id);
+        if (previous.has(id) && previous.get(id) !== JSON.stringify(trace)) {
+          traceDetails.delete(id);
+          if (id === selectedTraceId) selectedChanged = true;
+        }
+      }
       if (!traceSummaries.some((trace) => String(trace.id) === selectedTraceId)) {
         selectedTraceId = "";
         traceDetailGeneration += 1;
@@ -954,6 +1096,11 @@ async function loadModelTraces(sessionId, { force = false } = {}) {
       }
       renderTraceList(traceSummaries);
       ui("trace-load-state").textContent = "";
+      const detailLoading = traceDetailRequest?.id === selectedTraceId &&
+        traceDetailRequest.sessionId === sessionId && traceDetailRequest.generation === traceDetailGeneration;
+      if (selectedTraceId && (selectedChanged || (!traceDetails.has(selectedTraceId) && !detailLoading))) {
+        void loadTraceDetail(selectedTraceId, { force: selectedChanged });
+      }
     } catch (error) {
       if (generation !== traceSummaryGeneration || selection !== selectionGeneration ||
           sessionId !== selectedId || !tracePanelSelected()) return;
@@ -980,33 +1127,314 @@ async function selectTrace(traceId) {
   }
 
   selectedTraceId = id;
+  renderTraceList(traceSummaries);
+  renderTraceDetail(null, true);
+  await loadTraceDetail(id);
+}
+
+async function loadTraceDetail(id, { force = false } = {}) {
   const sessionId = selectedId;
   const selection = selectionGeneration;
   const generation = ++traceDetailGeneration;
-  renderTraceList(traceSummaries);
-  renderTraceDetail(null, true);
+  const request = { id, sessionId, generation };
+  traceDetailRequest = request;
   const isCurrent = () => sessionId === selectedId && selection === selectionGeneration &&
-    current?.id === sessionId && generation === traceDetailGeneration && selectedTraceId === id;
-  let detail = traceDetails.get(id);
-  if (!detail) {
-    try {
+    current?.id === sessionId && generation === traceDetailGeneration && selectedTraceId === id && tracePanelSelected();
+  try {
+    let detail = force ? null : traceDetails.get(id);
+    if (!detail) {
       const data = await api(
         `/api/sessions/${encodeURIComponent(sessionId)}/traces/${encodeURIComponent(id)}`,
       );
       if (!isCurrent()) return;
       detail = data.trace || data;
       traceDetails.set(id, detail);
-    } catch (error) {
-      if (!isCurrent()) return;
-      ui("trace-status").textContent = "调用详情加载失败";
-      ui("trace-error").textContent = error.message;
-      ui("trace-error").hidden = false;
-      ui("trace-request").textContent = "";
-      ui("trace-response").textContent = "";
-      return;
+    }
+    if (isCurrent()) renderTraceDetail(detail);
+  } catch (error) {
+    if (!isCurrent()) return;
+    renderTraceDetail(null, true);
+    ui("trace-status").textContent = "调用详情加载失败";
+    ui("trace-error").textContent = error.message;
+    ui("trace-error").hidden = false;
+  } finally {
+    if (traceDetailRequest === request) traceDetailRequest = null;
+  }
+}
+
+function learningPanelSelected() {
+  return !ui("panel-learning").hidden;
+}
+
+function learningElement(tag, value, className) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}
+
+function learningButton(label) {
+  const button = learningElement("button", label, "quiet-button");
+  button.type = "button";
+  return button;
+}
+
+function learningStatus(id, message, error = false) {
+  const output = ui(id);
+  if (output.textContent !== message) output.textContent = message;
+  output.classList.toggle("error", error);
+}
+
+function learningPath(sessionId) {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/learning`;
+}
+
+function resetLearning(sessionId) {
+  learningState = { sessionId, data: null, request: null, detail: null };
+  ui("learning-scope").textContent = "";
+  ui("learning-empty").hidden = true;
+  ui("learning-transitions-empty").hidden = true;
+  ui("learning-experiences").replaceChildren();
+  ui("learning-transitions").replaceChildren();
+  ui("learning-action-state").hidden = true;
+  learningStatus("learning-load-state", sessionId ? "正在加载学习记录…" : "");
+  setLearningDetail(null);
+}
+
+function learningTag(status, label) {
+  const tag = learningElement("span", label, "learning-tag");
+  tag.dataset.status = status;
+  return tag;
+}
+
+function renderLearningExperiences(experiences, sessionId) {
+  const cards = experiences.map((experience) => {
+    const card = learningElement("li", "", "learning-card");
+    const row = learningElement("div", "", "learning-row");
+    const tags = learningElement("div", "", "learning-tags");
+    tags.append(learningTag(experience.status, learningExperienceNames[experience.status] || "状态未知"));
+    if (!experience.owned) tags.append(learningElement("span", "分组共享", "learning-meta"));
+    row.append(tags);
+    if (experience.owned && experience.status !== "revoked") {
+      const revoke = learningButton("停用");
+      revoke.dataset.learningRevoke = String(experience.id);
+      revoke.disabled = learningRevocations.has(`${learningPath(sessionId)}/experiences/${encodeURIComponent(experience.id)}`);
+      row.append(revoke);
+    }
+    card.append(row, learningElement("p", experience.content || "", "learning-content"));
+    if (experience.applicable_when) {
+      card.append(learningElement("p", `适用条件：${experience.applicable_when}`, "learning-meta"));
+    }
+    card.append(learningElement("p", `支持 ${experience.supports ?? 0} · 反例 ${experience.contradictions ?? 0}`, "learning-meta"));
+    return card;
+  });
+  ui("learning-experiences").replaceChildren(...cards);
+  ui("learning-empty").hidden = cards.length > 0;
+}
+
+function learningFailureLabel(review) {
+  return !review?.closed && review?.result === "failure" ? `失败归类：${learningFailureNames[review.failure_kind] || "未知"}` : "";
+}
+
+function learningAssessment(transition) {
+  if (transition.review?.closed) return "未评估（已关闭）";
+  if (transition.review) return learningResultNames[transition.review.result] || "结果未知";
+  return transition.execution_status === "executed" && transition.reviewable !== 0 && transition.reviewable !== false
+    ? "待评估"
+    : "无法评估";
+}
+
+function renderLearningTransitions(transitions) {
+  const focused = document.activeElement?.dataset.learningTransition;
+  const cards = transitions.map((transition) => {
+    const card = learningElement("li", "", "learning-card");
+    const row = learningElement("div", "", "learning-row");
+    const tags = learningElement("div", "", "learning-tags");
+    const status = transition.review?.closed ? "closed" : (transition.review?.result || "pending");
+    tags.append(
+      learningTag(transition.execution_status, learningExecutionNames[transition.execution_status] || "执行状态未知"),
+      learningTag(status, learningAssessment(transition)),
+    );
+    const open = learningButton("查看证据");
+    open.dataset.learningTransition = String(transition.id);
+    open.setAttribute("aria-controls", "learning-detail");
+    open.setAttribute("aria-expanded", String(open.dataset.learningTransition === learningState.detail?.id));
+    row.append(tags, open);
+    card.append(row, learningElement("p", `预期：${transition.expected_result || "未记录"}`, "learning-content"));
+    const meta = [learningFailureLabel(transition.review), formatTime(transition.created_at)].filter(Boolean);
+    if (meta.length) card.append(learningElement("p", meta.join(" · "), "learning-meta"));
+    return card;
+  });
+  const list = ui("learning-transitions");
+  list.replaceChildren(...cards);
+  if (focused) {
+    const button = [...list.querySelectorAll("[data-learning-transition]")].find((item) => item.dataset.learningTransition === focused);
+    button?.focus({ preventScroll: true });
+  }
+  ui("learning-transitions-empty").hidden = cards.length > 0;
+}
+
+function setLearningDetail(id) {
+  const detail = id === null ? null : { id, loadedRevision: null, evidence: "" };
+  learningState.detail = detail;
+  ui("learning-detail").hidden = !detail;
+  learningStatus("learning-detail-state", detail ? "正在加载行动证据" : "");
+  ui("learning-detail-review").replaceChildren();
+  ui("learning-observations").replaceChildren();
+  const actions = ui("learning-actions");
+  actions.hidden = true;
+  actions.open = false;
+  ui("learning-action-list").textContent = "";
+  for (const button of ui("learning-transitions").querySelectorAll("[data-learning-transition]")) {
+    button.setAttribute("aria-expanded", String(button.dataset.learningTransition === id));
+  }
+  if (detail) {
+    ui("learning-detail").scrollIntoView({ block: "nearest" });
+    void loadLearningDetail(learningState);
+  }
+}
+
+function renderLearningDetail(data, detail, path) {
+  const review = data.review;
+  const assessed = review && !review.closed;
+  const fields = [[assessed ? "模型评估" : "评估状态", learningAssessment(data)]];
+  if (review?.closed && review.evidence) fields.push(["系统关闭原因", review.evidence]);
+  if (assessed) {
+    if (review.result === "failure") fields.push(["失败归类", learningFailureNames[review.failure_kind] || "未知"]);
+    if (review.evidence) fields.push(["评估证据", review.evidence]);
+    if (review.lesson) fields.push(["经验", review.lesson]);
+    if (review.applicable_when) fields.push(["适用条件", review.applicable_when]);
+  }
+  ui("learning-detail-review").replaceChildren(...fields.flatMap(([label, value]) => [
+    learningElement("dt", label), learningElement("dd", value),
+  ]));
+
+  const evidence = JSON.stringify([data.before, data.after, data.has_before_image, data.has_after_image, data.actions]);
+  if (detail.evidence === evidence) return;
+  detail.evidence = evidence;
+  const observations = ["before", "after"].map((timing) => {
+    const observation = data[timing];
+    const label = timing === "before" ? "行动前" : "行动后";
+    const figure = learningElement("figure", "");
+    figure.append(learningElement("figcaption", label));
+    const missing = learningElement("p", "暂无截图", "learning-meta");
+    if (data[`has_${timing}_image`]) {
+      const image = document.createElement("img");
+      image.alt = `${label}截图`;
+      if (observation?.width && observation?.height) {
+        image.width = observation.width;
+        image.height = observation.height;
+      }
+      image.addEventListener("error", () => {
+        missing.textContent = "截图加载失败";
+        image.replaceWith(missing);
+      }, { once: true });
+      image.src = `${path}/screenshots/${timing}`;
+      figure.append(image);
+    } else {
+      figure.append(missing);
+    }
+    if (observation?.title) figure.append(learningElement("p", observation.title, "learning-content"));
+    if (observation?.text) figure.append(learningElement("p", observation.text, "learning-meta"));
+    return figure;
+  });
+  ui("learning-observations").replaceChildren(...observations);
+  const actions = Array.isArray(data.actions) ? data.actions : [];
+  ui("learning-actions").hidden = !actions.length;
+  ui("learning-action-list").textContent = JSON.stringify(actions, null, 2);
+}
+
+async function loadLearningDetail(state) {
+  const detail = state.detail;
+  if (!detail || detail.loading || !learningPanelSelected()) return;
+  const { id } = detail;
+  const summary = state.data?.transitions.find((transition) => String(transition.id) === id);
+  const revision = JSON.stringify([summary?.execution_status, summary?.reviewable, summary?.review]);
+  if (detail.loadedRevision === revision) return;
+  detail.loading = true;
+  const path = `${learningPath(state.sessionId)}/transitions/${encodeURIComponent(id)}`;
+  try {
+    const data = await api(path);
+    if (learningState !== state || state.detail !== detail) return;
+    renderLearningDetail(data, detail, path);
+    detail.loadedRevision = revision;
+    learningStatus("learning-detail-state", "");
+  } catch {
+    if (learningState === state && state.detail === detail) {
+      learningStatus("learning-detail-state", "行动证据加载失败，正在等待重试。", true);
+    }
+  } finally {
+    detail.loading = false;
+  }
+}
+
+async function loadLearning(sessionId) {
+  const state = learningState;
+  if (!sessionId || sessionId !== state.sessionId || !learningPanelSelected() || state.request) return;
+  const request = {};
+  state.request = request;
+  if (!state.data && !ui("learning-load-state").textContent) {
+    learningStatus("learning-load-state", "正在加载学习记录…");
+  }
+  try {
+    const data = await api(learningPath(sessionId));
+    if (learningState !== state || state.request !== request) return;
+    const previous = state.data;
+    state.data = data;
+    ui("learning-scope").textContent = data.learning_scope ? `经验分组：${data.learning_scope}` : "经验范围：仅当前对话";
+    if (JSON.stringify(previous?.experiences) !== JSON.stringify(data.experiences)) {
+      renderLearningExperiences(data.experiences, sessionId);
+    }
+    if (JSON.stringify(previous?.transitions) !== JSON.stringify(data.transitions)) {
+      renderLearningTransitions(data.transitions);
+    }
+    learningStatus("learning-load-state", "");
+    void loadLearningDetail(state);
+  } catch {
+    if (learningState === state && state.request === request) {
+      learningStatus("learning-load-state", "学习记录加载失败，正在等待重试。", true);
+    }
+  } finally {
+    if (state.request === request) state.request = null;
+  }
+}
+
+async function revokeLearningExperience(button) {
+  const state = learningState;
+  const id = button.dataset.learningRevoke;
+  const path = `${learningPath(state.sessionId)}/experiences/${encodeURIComponent(id)}`;
+  const experience = state.data?.experiences.find((item) => String(item.id) === id);
+  if (!experience?.owned || experience.status === "revoked" || learningRevocations.has(path)) return;
+  learningRevocations.add(path);
+  button.disabled = true;
+  ui("learning-action-state").hidden = true;
+  try {
+    await api(path, "DELETE");
+    const active = learningState;
+    if (active.sessionId === state.sessionId) {
+      // Ignore reads that began before this revocation was acknowledged.
+      active.request = null;
+      if (active.data) {
+        const updated = active.data.experiences.find((item) => String(item.id) === id);
+        if (updated) updated.status = "revoked";
+        renderLearningExperiences(active.data.experiences, state.sessionId);
+      }
+      void loadLearning(state.sessionId);
+    }
+  } catch {
+    if (learningState === state) {
+      const output = ui("learning-action-state");
+      output.textContent = "停用经验失败，请重试。";
+      output.hidden = false;
+    }
+  } finally {
+    learningRevocations.delete(path);
+    if (learningState.sessionId === state.sessionId) {
+      const buttons = ui("learning-experiences").querySelectorAll("[data-learning-revoke]");
+      const remaining = Array.from(buttons).find((item) => item.dataset.learningRevoke === id);
+      if (remaining) remaining.disabled = false;
     }
   }
-  if (isCurrent()) renderTraceDetail(detail);
 }
 
 async function loadCurrent() {
@@ -1017,7 +1445,8 @@ async function loadCurrent() {
   if (generation !== detailGeneration || id !== selectedId) return;
   const session = data.session || data;
   renderSession(session);
-  if (tracePanelSelected()) void loadModelTraces(id);
+  if (tracePanelSelected()) void loadModelTraces(id, { force: true });
+  if (learningPanelSelected()) void loadLearning(id);
   const loadMemory = async () => {
     const memoryData = await api(
       `/api/sessions/${encodeURIComponent(id)}/memory`,
@@ -1030,26 +1459,31 @@ async function loadCurrent() {
   await Promise.all([loadMessages(id), loadMemory()]);
 }
 
+function showWelcome() {
+  current = null;
+  clearInterval(screenshotTimer);
+  ui("welcome").hidden = false;
+  ui("session-workspace").hidden = true;
+  ui("inspector").hidden = true;
+  ui("desktop-viewer").removeAttribute("src");
+  delete ui("desktop-viewer").dataset.viewer;
+}
+
 async function refresh() {
   if (polling) return;
   polling = true;
+  const revision = sessionListRevision;
   try {
     const data = await api("/api/sessions");
+    if (revision !== sessionListRevision) return;
     sessions = asList(data, "sessions");
     if (!sessions.some((session) => session.id === selectedId))
       selectSession(sessions[0]?.id || "");
     renderSessions();
     if (selectedId) await loadCurrent();
-    else {
-      current = null;
-      clearInterval(screenshotTimer);
-      ui("welcome").hidden = false;
-      ui("session-workspace").hidden = true;
-      ui("inspector").hidden = true;
-      ui("desktop-viewer").removeAttribute("src");
-      delete ui("desktop-viewer").dataset.viewer;
-    }
+    else showWelcome();
   } catch (error) {
+    if (revision !== sessionListRevision) return;
     ui("runtime-status").className = "runtime-status error";
     ui("runtime-status").lastChild.textContent = "服务连接中断";
   } finally {
@@ -1095,6 +1529,7 @@ function chooseDemo(kind) {
       : "阅读游戏规则，点击开始，然后按数字顺序点击 1 到 5，完成游戏。";
   ui("rules-urls").value = "";
   ui("rules-text").value = "";
+  ui("create-learning-scope").value = "";
   showCreate();
 }
 
@@ -1136,6 +1571,11 @@ async function sessionAction(action, button) {
 }
 
 ui("session-list").addEventListener("click", async (event) => {
+  const deleteButton = event.target.closest("[data-session-delete]");
+  if (deleteButton) {
+    await deleteSession(deleteButton.dataset.sessionDelete);
+    return;
+  }
   const button = event.target.closest("[data-session]");
   if (!button) return;
   selectSession(button.dataset.session);
@@ -1282,6 +1722,7 @@ ui("create-form").addEventListener("submit", async (event) => {
   renderCreateSubmit();
   ui("create-error").hidden = true;
   try {
+    const learningScope = ui("create-learning-scope").value.trim();
     const data = await api("/api/sessions", "POST", {
       url: ui("game-url").value.trim(),
       name: ui("game-name").value.trim(),
@@ -1292,6 +1733,7 @@ ui("create-form").addEventListener("submit", async (event) => {
         .filter(Boolean),
       rules_text: ui("rules-text").value.trim(),
       budget: readBudget("create-"),
+      ...(learningScope ? { learning_scope: learningScope } : {}),
     });
     selectSession((data.session || data).id);
     ui("create-dialog").close();
@@ -1319,22 +1761,40 @@ ui("create-form").addEventListener("submit", async (event) => {
     sessionAction(action, event.currentTarget),
   ),
 );
-ui("delete-session").addEventListener("click", async () => {
-  if (
-    !current || current.id !== selectedId ||
-    !confirm(`删除「${sessionLabel(current)}」的桌面并结束会话？`)
-  )
-    return;
-  const sessionId = current.id;
-  const generation = selectionGeneration;
+async function deleteSession(sessionId) {
+  const session = sessions.find((item) => item.id === sessionId);
+  if (!session || session.state === "creating" || pendingDeletes.has(sessionId)) return;
+  if (!confirm(`删除「${sessionLabel(session)}」？\n将结束该会话并删除桌面、消息、活动和记忆，无法撤销。`)) return;
+  pendingDeletes.add(sessionId);
+  renderSessions();
+  if (current?.id === sessionId) renderSession(current);
   try {
     await api(`/api/sessions/${encodeURIComponent(sessionId)}`, "DELETE");
-    if (sessionId !== selectedId || generation !== selectionGeneration) return;
-    selectSession("");
-    await refresh();
+    sessionListRevision += 1;
+    sessions = sessions.filter((item) => item.id !== sessionId);
+    const deletingSelected = selectedId === sessionId;
+    if (deletingSelected) selectSession(sessions[0]?.id || "");
+    for (const cache of [conversationDrafts, conversationCache, conversationErrors,
+      conversationLoadErrors, conversationScroll, memoryDrafts, rulesDrafts, budgetDrafts]) {
+      cache.delete(sessionId);
+    }
+    renderSessions();
+    notify(`已删除「${sessionLabel(session)}」`);
+    if (deletingSelected) {
+      if (selectedId) await loadCurrent();
+      else showWelcome();
+    }
   } catch (error) {
     notify(error.message, true);
+  } finally {
+    pendingDeletes.delete(sessionId);
+    renderSessions();
+    if (current?.id === selectedId) renderSession(current);
   }
+}
+
+ui("delete-session").addEventListener("click", () => {
+  if (current?.id === selectedId) void deleteSession(current.id);
 });
 ui("rules-content").addEventListener("input", () => {
   if (!selectedId) return;
@@ -1485,6 +1945,12 @@ ui("memory-list").addEventListener("submit", async (event) => {
 document.querySelectorAll("[data-panel]").forEach((button) =>
   button.addEventListener("click", () => {
     rememberScroll();
+    if (tracePanelSelected() !== (button.dataset.panel === "events")) {
+      traceSummaryGeneration += 1;
+      traceDetailGeneration += 1;
+      traceImageGeneration += 1;
+      traceSummaryRequest = null;
+    }
     document.querySelectorAll("[data-panel]").forEach((tab) => {
       const active = tab === button;
       tab.classList.toggle("active", active);
@@ -1497,13 +1963,36 @@ document.querySelectorAll("[data-panel]").forEach((button) =>
       stream.scrollTop = position.bottom ? stream.scrollHeight : position.top;
     }
     if (button.dataset.panel === "events" && current?.id === selectedId) {
+      if (selectedTraceId && traceDetails.has(selectedTraceId)) renderTraceDetail(traceDetails.get(selectedTraceId));
       void loadModelTraces(selectedId, { force: true });
+    }
+    if (button.dataset.panel === "learning" && current?.id === selectedId) {
+      void loadLearning(selectedId);
     }
   }),
 );
+ui("learning-experiences").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-learning-revoke]");
+  if (button) void revokeLearningExperience(button);
+});
+ui("learning-transitions").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-learning-transition]");
+  if (!button) return;
+  const id = button.dataset.learningTransition;
+  setLearningDetail(learningState.detail?.id === id ? null : id);
+});
+ui("learning-detail-close").addEventListener("click", () => {
+  const active = ui("learning-transitions").querySelector('[aria-expanded="true"]');
+  setLearningDetail(null);
+  active?.focus();
+});
 ui("trace-list").addEventListener("click", (event) => {
   const button = event.target.closest("[data-trace-id]");
   if (button) void selectTrace(button.dataset.traceId);
+});
+ui("trace-include-image").addEventListener("change", () => {
+  const trace = traceDetails.get(selectedTraceId);
+  if (trace && tracePanelSelected()) void renderTraceRequest(trace);
 });
 ui("refresh-screen").addEventListener("click", () => {
   if (!current) return;

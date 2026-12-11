@@ -1,6 +1,6 @@
 """Validated contracts shared by the planner, console and desktop driver."""
 
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -62,19 +62,62 @@ def validate_batch(actions: list[Action]) -> list[Action]:
     return actions
 
 
+LearningId = Annotated[int, Field(gt=0, strict=True)]
+
+
+class ExperienceFeedback(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    experience_id: LearningId
+    verdict: Literal['supported', 'contradicted', 'uncertain']
+
+
+class TransitionReview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    transition_id: LearningId
+    result: Literal['success', 'failure', 'uncertain']
+    failure_kind: Literal['strategy', 'execution', 'environment', 'unknown'] = 'unknown'
+    evidence: str = Field(max_length=2000)
+    lesson: str = Field(default='', max_length=2000)
+    applicable_when: str = Field(default='', max_length=1000)
+    feedback: list[ExperienceFeedback] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode='after')
+    def check_review(self):
+        if self.result != 'uncertain' and not self.evidence.strip():
+            raise ValueError('A conclusive review requires evidence')
+        if self.lesson.strip() and not self.applicable_when.strip():
+            raise ValueError('A lesson requires applicability conditions')
+        if len({item.experience_id for item in self.feedback}) != len(self.feedback):
+            raise ValueError('Feedback experience IDs must be unique')
+        return self
+
+
 class Decision(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     thought: str = Field(default='', max_length=4000)
     rules: str = Field(default='', max_length=10000)
-    memory: str = Field(default='', max_length=4000)
+    memory: str = Field(default='', max_length=4000, description='Legacy unverified strategy proposal')
     outcome: Literal['continue', 'won', 'lost', 'done'] = 'continue'
     actions: list[Action] = Field(default_factory=list, max_length=20)
+    expected_result: str = Field(default='', max_length=1000)
+    applicable_when: str = Field(default='', max_length=1000)
+    used_experience_ids: list[LearningId] = Field(default_factory=list, max_length=8)
+    review: TransitionReview | None = None
 
     @field_validator('actions')
     @classmethod
     def check_batch(cls, value):
         return validate_batch(value)
+
+    @field_validator('used_experience_ids')
+    @classmethod
+    def check_experience_ids(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError('Used experience IDs must be unique')
+        return value
 
 
 class RunBudget(BaseModel):
@@ -105,6 +148,12 @@ class SessionCreate(BaseModel):
     rules_urls: list[str] = Field(default_factory=list, max_length=8)
     rules_text: str = Field(default='', max_length=20000)
     budget: RunBudget = Field(default_factory=RunBudget)
+    learning_scope: str = Field(default='', max_length=160)
+
+    @field_validator('learning_scope', mode='before')
+    @classmethod
+    def strip_learning_scope(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator('url')
     @classmethod

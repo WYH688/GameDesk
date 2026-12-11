@@ -23,6 +23,18 @@ def test_has_queued_user_messages(tmp_path):
 from game_desktop.memory import MemoryStore, game_key
 
 
+def test_recall_session_can_exclude_model_strategies_before_candidate_limit(tmp_path):
+    store = MemoryStore(tmp_path / 'memory.sqlite')
+    rule_id = store.add_session_memory('s1', 'rules', 'Look ahead', 'user')
+    user_strategy_id = store.add_session_memory('s1', 'strategy', 'Choose the open gate', 'user')
+    model_rule_id = store.add_session_memory('s1', 'rule', 'Wait for the signal', 'model:test')
+    for index in range(250):
+        store.add_session_memory('s1', 'strategy', f'Gate play {index}', 'model:test')
+    assert all(row['source'] == 'model:test' for row in store.recall_session('s1', limit=3))
+    filtered = store.recall_session('s1', 'gate', limit=3, exclude_model_strategies=True)
+    assert [row['id'] for row in filtered] == [user_strategy_id, model_rule_id, rule_id]
+
+
 def test_game_key_normalizes_host_port_and_fragment():
     assert game_key('https://EXAMPLE.com:443/game#help') == game_key('https://example.com/game')
     assert game_key('https://example.com/other') != game_key('https://example.com/game')

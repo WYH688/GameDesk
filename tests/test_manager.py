@@ -657,7 +657,8 @@ def test_same_url_conversations_isolate_supplied_fetched_and_model_memories(tmp_
     import game_desktop.manager as module
     monkeypatch.setattr(module, 'fetch_rules', lambda url: 'Fetched from ' + url)
     planner = RecordingPlanner()
-    planner.result = Decision(rules='First model rule', memory='First model strategy', outcome='done')
+    planner.result = Decision(rules='First model rule', memory='First model strategy', outcome='done',
+                              actions=[Action(type='press', key='right')])
     manager = SessionManager(MemoryStore(tmp_path/'scope.db'), Runtime(), planner, desktop_factory=Desktop)
     first = manager.create(SessionCreate(url='https://game.test/', goal='First', rules_text='First supplied',
                                         rules_urls=['https://game.test/first-help']))['id']
@@ -681,9 +682,10 @@ def test_same_url_conversations_isolate_supplied_fetched_and_model_memories(tmp_
         planner.decide = capture
         manager.start(first, RunBudget(max_calls=1, max_seconds=10))
         join_session_worker(manager, first)
-        assert {'First model rule', 'First model strategy'} <= {
-            row['content'] for row in manager.get(first)['memories']
-        }
+        assert 'First model rule' in {row['content'] for row in manager.get(first)['memories']}
+        assert 'First model strategy' not in {row['content'] for row in manager.get(first)['memories']}
+        assert any(row['content'] == 'First model strategy' and row['status'] == 'candidate'
+                   for row in manager.store.learning.list_session(first)['experiences'])
         assert any(row['kind'] == 'episode' for row in manager.get(first)['memories'])
         assert manager.store.recall(manager.get(first)['game_id']) == []
 
@@ -732,6 +734,8 @@ def test_past_decision_fields_cannot_restore_changed_memories_at_next_boundary(s
     manager.start(sid, RunBudget(max_calls=1, max_seconds=10))
     join_session_worker(manager, sid)
     raw_decision = next(event for event in manager.store.events(sid) if event['kind'] == 'decision')
+    # Strategies explicitly supplied by the user still support edit/delete.
+    manager.store.add_session_memory(sid, 'strategy', 'Old discovered strategy', 'user')
     for row in manager.get(sid)['memories']:
         if row['content'] not in ('Old discovered rule', 'Old discovered strategy'):
             continue
@@ -781,6 +785,8 @@ def test_next_planner_context_cannot_recover_old_knowledge_from_episode_or_thoug
     raw_completed = next(event for event in raw_events if event['kind'] == 'completed')
     raw_progress = next(message for message in manager.store.conversation_messages(sid)
                         if message['metadata'].get('kind') == 'progress')
+    # Model proposals are now candidates; keep testing user-authored strategy edits.
+    manager.store.add_session_memory(sid, 'strategy', 'Old strategy text', 'user')
     old_memories = manager.get(sid)['memories']
     for row in old_memories:
         if row['content'] not in ('Old rule text', 'Old strategy text'):

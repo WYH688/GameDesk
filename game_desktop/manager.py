@@ -7,6 +7,7 @@ import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 from .desktop import DesktopClient
+from . import learning_loop
 from .memory import game_key
 from .planner import (
     CONVERSATION_LIMIT, bounded_conversation, fetch_rules, planning_episode_content, planning_history,
@@ -31,6 +32,7 @@ class Entry:
     page_check_pending: bool = False
     page_recovery_target: str = ''
     deleting: bool = False
+    pending_learning_transition: int | None = None
     actions_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -41,6 +43,7 @@ class SessionManager:
         self.lock = threading.RLock()
         self._entries = {}
         for saved in store.sessions():
+            store.learning.close_pending(saved['id'], 'Control service restarted before review')
             if not saved.get('memory_scope_initialized'):
                 # URL archives cannot establish which conversation owned a row.
                 # Mark even empty scopes once; events must never rebuild deleted rules.
@@ -146,7 +149,7 @@ class SessionManager:
         self.store.event(entry.data['id'], kind, payload)
 
     def _session_memories(self, sid, query='', limit=12):
-        memories = self.store.recall_session(sid, query, limit)
+        memories = self.store.recall_session(sid, query, limit, exclude_model_strategies=True)
         for memory in memories:
             if memory['kind'] == 'episode':
                 memory['content'] = planning_episode_content(memory['content'])
@@ -180,7 +183,7 @@ class SessionManager:
         data = dict(id=sid, game_id=game_key(request.url), name=request.name or urlsplit(request.url).hostname,
                     url=request.url, goal=request.goal, state='creating', viewer_url='', error='', outcome='',
                     steps=0, calls=0, budget=request.budget.model_dump(), created_at=now(), updated_at=now(),
-                    memory_scope_initialized=True, memory_scope_notice='')
+                    memory_scope_initialized=True, memory_scope_notice='', learning_scope=request.learning_scope)
         e = Entry(data)
         with self.lock:
             self._entries[sid] = e
@@ -353,8 +356,6 @@ class SessionManager:
                     if time.monotonic() >= deadline:
                         outcome = 'budget'
                         break
-                    e.data['calls'] += 1
-                    self._save(e)
                     # Read recent context before claiming: a later arrival can only enter
                     # this cycle through the atomic claim, never a follow-up history read.
                     recent = self.store.conversation_messages(e.data['id'], limit=CONVERSATION_LIMIT)
@@ -372,7 +373,19 @@ class SessionManager:
                     claimed = [message for message in claimed if message['id'] in included_ids]
                 memories = self._session_memories(e.data['id'], e.data['goal'])
                 history = planning_history(self.store.events(e.data['id'], limit=8))
+                learning = learning_loop.context(self.store.learning, e, observation)
+                observation = {**observation, 'learning': learning}
                 self._event(e, 'observation', {k: observation.get(k) for k in ('url', 'title', 'text')})
+                # Reserve the call only after context and evidence are prepared.
+                # Pause/stop or a deadline during that work must prevent dispatch.
+                with self.lock:
+                    if not self._current(e, generation):
+                        return
+                    if time.monotonic() >= deadline:
+                        outcome = 'budget'
+                        break
+                    e.data['calls'] += 1
+                    self._save(e)
                 if callable(getattr(planner, 'decide_with_trace', None)):
                     trace_session_id = e.data['id']
 
@@ -402,6 +415,9 @@ class SessionManager:
                             self._event(e, 'discarded', {'reason': 'Run time budget expired'})
                             outcome = 'budget'
                             break
+                        reviewed = learning_loop.accept_review(self.store.learning, e, decision, learning)
+                        if reviewed is not None:
+                            self._event(e, 'learning_review', {'transition_id': decision.review.transition_id})
                         self._event(e, 'decision', decision.model_dump())
                         # This validated decision has accepted its guidance. Consume it
                         # before effects begin so a later pause cannot replay it.
@@ -411,11 +427,9 @@ class SessionManager:
                         self._assistant_message(e, progress, 'progress')
                     # Pause invalidates generation first, then waits for this executor to release.
                     if decision.actions:
-                        e.desktop.actions(decision.actions)
+                        self._execute_observed_actions(e, generation, decision, observation, learning)
                     if decision.rules:
                         self.add_memory(e.data['id'], 'rules', decision.rules, observation.get('url', 'screen'))
-                    if decision.memory:
-                        self.store.add_session_memory(e.data['id'], 'strategy', decision.memory, 'model:session:' + e.data['id'])
                     with self.lock:
                         if not self._current(e, generation):
                             self._event(e, 'discarded', {'reason': 'Paused or stopped while actions were pending'})
@@ -469,6 +483,31 @@ class SessionManager:
                                         and self.store.has_queued_user_messages(e.data['id'], after_id=message_boundary)):
                                     self._dispatch_waiting(e)
 
+    def _execute_observed_actions(self, e, generation, decision, observation, learning):
+        """Caller holds actions_lock until the batch and its evidence are captured."""
+        status = 'executed'
+        after = {}
+        try:
+            e.desktop.actions(decision.actions)
+        except Exception:
+            status = 'error'
+            after = {'browser_error': 'action_execution_failed'}
+            raise
+        finally:
+            if status == 'executed':
+                try:
+                    after = e.desktop.observe()
+                except Exception:
+                    status = 'error'
+                    after = {'browser_error': 'post_action_observation_failed'}
+            with self.lock:
+                if not self._current(e, generation):
+                    status = 'interrupted'
+                transition_id = learning_loop.record(
+                    self.store.learning, e, decision, observation, after, learning, status, generation=generation,
+                )
+                self._event(e, 'learning_transition', {'transition_id': transition_id, 'execution_status': status})
+
     def _release(self, e):
         if e.desktop:
             with e.actions_lock:
@@ -487,6 +526,8 @@ class SessionManager:
             if state in ('paused', 'manual') and not e.desktop:
                 raise ValueError('Desktop is not ready')
             e.generation += 1
+            e.pending_learning_transition = None
+            self.store.learning.close_pending(sid, 'Control interrupted before review: ' + state)
             self._finish_clock(e)
             e.data['state'] = state
             self._event(e, state, {})

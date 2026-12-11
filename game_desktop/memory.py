@@ -1,6 +1,9 @@
 """Persistent conversation memories and events, with archived URL memories."""
 
 from contextlib import contextmanager
+import base64
+import binascii
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,6 +11,8 @@ from pathlib import Path
 import re
 import sqlite3
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from .learning import LearningStore
 
 
 _MODEL_TRACE_SECRET_QUERY_KEYS = {
@@ -57,6 +62,44 @@ def _replace_image_data_urls(value):
     if isinstance(value, str):
         return _IMAGE_DATA_URL.sub(_IMAGE_DATA_MARKER, value)
     return value
+
+
+def _indexed_request_images(request, screenshot_png):
+    """Keep each Responses evidence frame distinct without inline image storage."""
+    request = copy.deepcopy(request)
+    images = []
+    seen = {}
+    messages = request.get('input', []) if isinstance(request, dict) else []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict) or not isinstance(message.get('content'), list):
+            continue
+        for item in message['content']:
+            if not isinstance(item, dict) or item.get('type') != 'input_image':
+                continue
+            value = item.get('image_url')
+            if not isinstance(value, str) or not value.startswith('data:image/'):
+                continue
+            # Invalid or oversized images cannot be reconstructed as the current frame.
+            item['image_url'] = '[image data unavailable]'
+            if len(value) > 12 * 1024 * 1024:
+                continue
+            match = re.fullmatch(r'data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)', value)
+            if not match:
+                continue
+            try:
+                raw = base64.b64decode(match[2], validate=True)
+            except (ValueError, binascii.Error):
+                continue
+            if raw == screenshot_png:
+                item['image_url'] = _IMAGE_DATA_MARKER
+                continue
+            key = (match[1], raw)
+            if key not in seen:
+                index = len(images) + 1
+                seen[key] = index
+                images.append((index, match[1], raw))
+            item['image_url'] = '[image data stored separately:' + str(seen[key]) + ']'
+    return request, images
 
 
 def game_key(url: str) -> str:
@@ -122,6 +165,11 @@ class MemoryStore:
                     screenshot_png BLOB NOT NULL, http_status INTEGER, response_body TEXT NOT NULL,
                     error TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS model_trace_images (
+                    trace_id INTEGER NOT NULL, image_index INTEGER NOT NULL,
+                    media_type TEXT NOT NULL, image_bytes BLOB NOT NULL,
+                    PRIMARY KEY(trace_id, image_index)
+                );
                 CREATE INDEX IF NOT EXISTS model_trace_session
                     ON model_traces(session_id, id DESC);
             ''')
@@ -129,6 +177,7 @@ class MemoryStore:
                 "UPDATE conversation_messages SET status='queued' "
                 "WHERE role='user' AND status='processing'"
             )
+        self.learning = LearningStore(path)
 
     @contextmanager
     def _connection(self):
@@ -136,6 +185,7 @@ class MemoryStore:
         connection.row_factory = sqlite3.Row
         try:
             with connection:
+                connection.execute('PRAGMA foreign_keys=ON')
                 yield connection
         finally:
             connection.close()
@@ -245,11 +295,13 @@ class MemoryStore:
             )
             return cursor.rowcount > 0
 
-    def recall_session(self, session_id, query='', limit=12) -> list[dict]:
+    def recall_session(self, session_id, query='', limit=12, exclude_model_strategies=False) -> list[dict]:
         limit = max(1, min(int(limit), 100))
+        filter_sql = " AND NOT (kind='strategy' AND source LIKE 'model:%')" if exclude_model_strategies else ''
         with self._connection() as connection:
             rows = [dict(row) for row in connection.execute(
-                'SELECT * FROM session_memories WHERE session_id=? ORDER BY id DESC LIMIT 250', (session_id,)
+                f'SELECT * FROM session_memories WHERE session_id=?{filter_sql} ORDER BY id DESC LIMIT 250',
+                (session_id,),
             )]
         return self._rank_memories(rows, query, limit)
 
@@ -293,8 +345,13 @@ class MemoryStore:
 
     def delete_session(self, session_id):
         with self._connection() as connection:
+            self.learning.delete_session(connection, session_id)
             connection.execute('DELETE FROM events WHERE session_id=?', (session_id,))
             connection.execute('DELETE FROM conversation_messages WHERE session_id=?', (session_id,))
+            connection.execute(
+                'DELETE FROM model_trace_images WHERE trace_id IN (SELECT id FROM model_traces WHERE session_id=?)',
+                (session_id,),
+            )
             connection.execute('DELETE FROM model_traces WHERE session_id=?', (session_id,))
             connection.execute('DELETE FROM session_memories WHERE session_id=?', (session_id,))
             connection.execute('DELETE FROM episodes WHERE session_id=?', (session_id,))
@@ -302,6 +359,7 @@ class MemoryStore:
 
     def add_model_trace(self, session_id, model, endpoint, request_json, screenshot_png) -> int:
         endpoint = _redact_model_trace_endpoint(endpoint)
+        request_json, images = _indexed_request_images(request_json, bytes(screenshot_png))
         request_json = json.dumps(_replace_image_data_urls(request_json), ensure_ascii=False)
         with self._connection() as connection:
             cursor = connection.execute(
@@ -310,6 +368,10 @@ class MemoryStore:
                 'response_body,error,created_at,completed_at) '
                 'VALUES(?,?,?,\'pending\',?,?,NULL,\'\',\'\',?,NULL)',
                 (session_id, str(model), str(endpoint), request_json, bytes(screenshot_png), now()),
+            )
+            connection.executemany(
+                'INSERT INTO model_trace_images(trace_id,image_index,media_type,image_bytes) VALUES(?,?,?,?)',
+                [(cursor.lastrowid, index, media_type, raw) for index, media_type, raw in images],
             )
             return cursor.lastrowid
 
@@ -344,7 +406,24 @@ class MemoryStore:
         trace = dict(row)
         trace['request_json'] = json.loads(trace['request_json'])
         trace['screenshot_png'] = bytes(trace['screenshot_png'])
+        with self._connection() as connection:
+            trace['request_images'] = [
+                {'index': row['image_index'], 'marker': '[image data stored separately:' + str(row['image_index']) + ']'}
+                for row in connection.execute(
+                    'SELECT image_index FROM model_trace_images WHERE trace_id=? ORDER BY image_index', (trace_id,),
+                )
+            ]
         return trace
+
+    def get_model_trace_image(self, session_id, trace_id, image_index):
+        with self._connection() as connection:
+            row = connection.execute(
+                'SELECT i.media_type,i.image_bytes FROM model_trace_images i '
+                'JOIN model_traces t ON t.id=i.trace_id '
+                'WHERE t.session_id=? AND t.id=? AND i.image_index=?',
+                (session_id, trace_id, image_index),
+            ).fetchone()
+        return {'media_type': row['media_type'], 'image_bytes': bytes(row['image_bytes'])} if row else None
 
     @staticmethod
     def _validate_message_status(status):

@@ -217,13 +217,21 @@
           >
             记忆</button
           ><button
+            id="tab-learning"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-learning"
+            data-panel="learning"
+          >
+            学习记录</button
+          ><button
             id="tab-events"
             role="tab"
             aria-selected="false"
             aria-controls="panel-events"
             data-panel="events"
           >
-            活动
+            Agent 轨迹
           </button>
         </div>
         <section
@@ -275,7 +283,7 @@
           </div>
           <p id="memory-scope-notice" class="panel-note scope-notice" role="status" hidden></p>
           <div class="panel-note">
-            规则和经验仅保存在当前对话中。即使游戏地址相同，新对话也会独立开始。
+            游戏规则、对话与手动笔记仅用于当前对话。
           </div>
         </section>
         <section
@@ -303,6 +311,41 @@
           </form>
         </section>
         <section
+          id="panel-learning"
+          class="inspector-panel"
+          role="tabpanel"
+          aria-labelledby="tab-learning"
+          hidden
+        >
+          <section class="panel-section learning-section" aria-labelledby="learning-experiences-heading">
+            <h2 id="learning-experiences-heading">学习经验</h2>
+            <p id="learning-scope" class="panel-note"></p>
+            <p class="muted">状态由模型根据行动证据评估。</p>
+            <p id="learning-load-state" class="learning-state" role="status"></p>
+            <p id="learning-action-state" class="form-error" role="alert" hidden></p>
+            <p id="learning-empty" class="empty-copy" hidden>暂无学习经验</p>
+            <ul id="learning-experiences" class="learning-list" aria-label="学习经验"></ul>
+          </section>
+          <section class="panel-section learning-section" aria-labelledby="learning-transitions-heading">
+            <h2 id="learning-transitions-heading">行动记录</h2>
+            <p id="learning-transitions-empty" class="empty-copy" hidden>暂无行动记录</p>
+            <ol id="learning-transitions" class="learning-list" aria-label="行动记录"></ol>
+            <section id="learning-detail" class="learning-detail" aria-labelledby="learning-detail-heading" hidden>
+              <div class="learning-row">
+                <h3 id="learning-detail-heading">行动证据</h3>
+                <button id="learning-detail-close" class="quiet-button" type="button">收起</button>
+              </div>
+              <p id="learning-detail-state" class="learning-state" role="status"></p>
+              <dl id="learning-detail-review" class="learning-review"></dl>
+              <div id="learning-observations" class="learning-observations"></div>
+              <details id="learning-actions" hidden>
+                <summary>操作明细</summary>
+                <pre id="learning-action-list" class="trace-code"></pre>
+              </details>
+            </section>
+          </section>
+        </section>
+        <section
           id="panel-events"
           class="inspector-panel"
           role="tabpanel"
@@ -310,8 +353,8 @@
           hidden
         >
           <section class="panel-section model-traces-section" aria-labelledby="trace-heading">
-            <h2 id="trace-heading">模型调用</h2>
-            <p class="muted">查看每次模型请求及其原始回复</p>
+            <h2 id="trace-heading">Agent 轨迹</h2>
+            <p class="muted">按时间查看每次完整模型请求与原始返回，运行中自动更新。</p>
           </section>
           <p id="trace-retention" class="panel-note trace-retention">
             模型请求、回复与截图仅保存在本机，直到删除此对话。
@@ -323,9 +366,15 @@
               <h3>调用详情</h3>
               <p id="trace-status" class="trace-status"></p>
             </div>
+            <p id="trace-metadata" class="trace-metadata"></p>
             <p id="trace-error" class="trace-error" role="alert" hidden></p>
             <div class="trace-content-block">
-              <h4>请求 JSON</h4>
+              <div class="trace-request-heading">
+                <h4>完整请求 JSON</h4>
+                <label class="trace-image-option"><input id="trace-include-image" type="checkbox" disabled>显示图片 Base64</label>
+              </div>
+              <p class="trace-content-note">请求文本完整显示；图片默认在下方单独展示，勾选后可在 JSON 中查看完整图片数据。</p>
+              <p id="trace-image-state" class="trace-content-note" role="status" aria-live="polite"></p>
               <pre id="trace-request" class="trace-code"></pre>
             </div>
             <div class="trace-content-block">
@@ -333,7 +382,8 @@
               <img id="trace-screenshot" class="trace-screenshot" alt="本次模型调用的游戏截图" hidden>
             </div>
             <div class="trace-content-block">
-              <h4>原始回复</h4>
+              <h4>原始返回（完整正文）</h4>
+              <p id="trace-response-state" class="trace-content-note" role="status" aria-live="polite" hidden></p>
               <pre id="trace-response" class="trace-code trace-response"></pre>
             </div>
           </section>
@@ -386,9 +436,14 @@
             required
           ></textarea>
         </label>
+        <label for="create-learning-scope">
+          经验分组（版本 / 关卡） <span class="optional">可选</span>
+          <input id="create-learning-scope" maxlength="160" aria-describedby="create-learning-scope-hint" />
+        </label>
+        <p id="create-learning-scope-hint" class="field-hint">留空仅当前对话；同网址、同分组可复用已验证经验。</p>
         <details class="rules-details">
           <summary>提供规则或玩法说明</summary>
-          <p class="field-hint">仅用于当前对话的游戏。新对话有独立规则和记忆，即使游戏地址相同。</p>
+          <p class="field-hint">仅用于当前对话的游戏。</p>
           <label
             >规则地址 <span class="optional">每行一个，可选</span
             ><textarea

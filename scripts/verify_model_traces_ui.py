@@ -1,4 +1,4 @@
-"""Verify Activity trace review with every API request fulfilled by fixtures."""
+"""Verify full Agent trace review with every API request fulfilled by fixtures."""
 import argparse
 import base64
 import json
@@ -16,6 +16,7 @@ CHROME = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
 PNG = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pN8AAAAASUVORK5CYII='
 )
+PNG_DATA_URL = 'data:image/png;base64,' + base64.b64encode(PNG).decode('ascii')
 
 
 class Sandbox:
@@ -44,6 +45,7 @@ class Sandbox:
         }
         self.success_raw = '{"message":"<img src=x onerror=\\"window.__traceXss=1\\"> <script>window.__traceXss=2</script>"}'
         self.invalid_raw = '{"actions": [broken-json]}'
+        self.long_text = 'full-payload-' * 1600 + 'END-OF-FULL-PAYLOAD'
         self.summaries = {
             'A': [
                 self.summary(11, 'A', 'invalid_decision', '2026-12-07T10:01:00+00:00', 'Response did not match the decision schema'),
@@ -74,6 +76,7 @@ class Sandbox:
         self.history = []
         self.pending = []
         self.hold_paths = []
+        self.failed_screenshots = set()
         page.route('**/api/**', self.route)
         page.on('pageerror', lambda error: report['page_errors'].append(str(error)))
 
@@ -85,7 +88,9 @@ class Sandbox:
             'model': 'fixture-model',
             'status': status,
             'created_at': created_at,
-            'http_status': 200,
+            'completed_at': None if status == 'pending' else created_at,
+            'endpoint': 'https://fixture.test/v1/responses',
+            'http_status': None if status in ('pending', 'network_error') else 200,
             'error': error,
         }
 
@@ -111,7 +116,10 @@ class Sandbox:
         index = next((i for i, item in enumerate(self.pending) if item['path'] == path), None)
         assert index is not None, f'No delayed request to release: {path}'
         item = self.pending.pop(index)
-        item['route'].fulfill(status=item['status'], json=item['payload'])
+        if 'body' in item:
+            item['route'].fulfill(status=item['status'], body=item['body'], content_type='image/png')
+        else:
+            item['route'].fulfill(status=item['status'], json=item['payload'])
 
     def route(self, route):
         request = route.request
@@ -152,21 +160,29 @@ class Sandbox:
                 status, payload = 404, {'detail': 'Unknown fixture trace'}
             else:
                 payload = self.details[trace_id]
-                if path in self.hold_paths:
-                    self.hold_paths.remove(path)
-                    self.pending.append({'route': route, 'path': path, 'status': status, 'payload': payload})
-                    return
         elif len(pieces) == 6 and pieces[:2] == ['api', 'sessions'] and pieces[2] in self.sessions and pieces[3] == 'traces' and pieces[5] == 'screenshot':
             sid, trace_id = pieces[2], int(pieces[4])
             if self.details.get(trace_id, {}).get('session_id') != sid:
                 status, payload = 404, {'detail': 'Unknown fixture trace'}
             else:
+                if path in self.failed_screenshots and request.resource_type == 'fetch':
+                    route.fulfill(status=503, json={'detail': 'Fixture screenshot unavailable'})
+                    return
+                if path in self.hold_paths and request.resource_type == 'fetch':
+                    self.hold_paths.remove(path)
+                    self.pending.append({'route': route, 'path': path, 'status': 200, 'body': PNG})
+                    return
                 route.fulfill(status=200, body=PNG, content_type='image/png')
                 return
         else:
             self.report['unexpected_api'].append(item)
             status, payload = 404, {'detail': 'Unexpected fixture API'}
 
+        if path in self.hold_paths:
+            self.hold_paths.remove(path)
+            snapshot = json.loads(json.dumps(payload))
+            self.pending.append({'route': route, 'path': path, 'status': status, 'payload': snapshot})
+            return
         route.fulfill(status=status, json=payload)
 
 
@@ -229,9 +245,150 @@ def run(page, sandbox, report):
     assert page.evaluate('window.__traceXss === undefined')
     report['checks'].append('Successful trace shows request JSON, PNG, status and exact raw response as literal text')
 
+    # New calls and a selected in-flight call must update through ordinary polling.
+    pending_path = '/api/sessions/A/traces/12'
+    pending = sandbox.summary(12, 'A', 'pending', '2026-12-07T10:03:00+00:00', None)
+    full_request = {
+        **sandbox.request_json,
+        'input': [{'role': 'user', 'content': [
+            {'type': 'input_text', 'text': sandbox.long_text},
+            {'type': 'input_image', 'image_url': '[image data stored separately]'},
+            {'type': 'image_url', 'image_url': {'url': '[image data stored separately]'}},
+        ]}],
+        'literal_marker': '[image data stored separately]',
+    }
+    sandbox.summaries['A'].append(pending)
+    sandbox.details[12] = {**pending, 'request_json': full_request, 'response_body': None}
+    page.locator('[data-trace-id="12"]').wait_for(state='visible', timeout=6500)
+    page.locator('[data-trace-id="12"]').click()
+    page.wait_for_function('() => document.querySelector("#trace-request").textContent.includes("END-OF-FULL-PAYLOAD")')
+    assert page.locator('#trace-request').text_content() == json.dumps(full_request, ensure_ascii=False, indent=2)
+    assert page.locator('#trace-response').text_content() == ''
+    assert '等待' in page.locator('#trace-response-state').inner_text()
+    assert not page.locator('#trace-include-image').is_checked()
+    page.locator('#trace-include-image').check()
+    page.wait_for_function('(expected) => JSON.parse(document.querySelector("#trace-request").textContent).input[0].content[1].image_url === expected', arg=PNG_DATA_URL)
+    restored = json.loads(page.locator('#trace-request').text_content())
+    assert restored['input'][0]['content'][1]['image_url'] == PNG_DATA_URL
+    assert restored['input'][0]['content'][2]['image_url']['url'] == PNG_DATA_URL
+    assert restored['literal_marker'] == '[image data stored separately]'
+    assert restored['input'][0]['content'][0]['text'] == sandbox.long_text
+    assert sandbox.details[12]['request_json'] == full_request, 'Showing image data mutated the stored request fixture'
+    page.locator('#trace-include-image').uncheck()
+    assert page.locator('#trace-request').text_content() == json.dumps(full_request, ensure_ascii=False, indent=2)
+    report['checks'].append('Full request text is untruncated; optional PNG Base64 restores exact bytes only in image fields')
+
+    completed = {**pending, 'status': 'success', 'http_status': 200, 'completed_at': '2026-12-07T10:03:04+00:00'}
+    completed_raw = sandbox.long_text + '\n{"unparsed": <raw response>}'
+    sandbox.summaries['A'][-1] = completed
+    sandbox.details[12] = {**completed, 'request_json': full_request, 'response_body': completed_raw}
+    page.wait_for_function('(expected) => document.querySelector("#trace-response").textContent === expected', arg=completed_raw, timeout=6500)
+    assert page.locator('[data-trace-id="12"]').get_attribute('aria-expanded') == 'true'
+    assert '2026-12-07T10:03:04+00:00' in page.locator('#trace-metadata').inner_text()
+    assert 'https://fixture.test/v1/responses' in page.locator('#trace-metadata').inner_text()
+    assert page.locator('#trace-response-state').is_hidden()
+    detail_count = len(sandbox.calls(suffix='/12'))
+    summary_count = len(sandbox.calls(suffix='/traces'))
+    page.locator('[data-trace-id="12"]').focus()
+    deadline = time.monotonic() + 6
+    while len(sandbox.calls(suffix='/traces')) == summary_count and time.monotonic() < deadline:
+        page.wait_for_timeout(50)
+    assert len(sandbox.calls(suffix='/traces')) > summary_count
+    page.wait_for_timeout(100)
+    assert len(sandbox.calls(suffix='/12')) == detail_count, 'Unchanged selected detail refetched on every poll'
+    assert page.locator('[data-trace-id="12"]').evaluate('(button) => button === document.activeElement'), \
+        'An ordinary trace poll removed keyboard focus from the selected summary'
+    report['checks'].append('New calls appear live and the selected pending call completes without collapse or redundant detail fetches')
+
+    screenshot_path = pending_path + '/screenshot'
+    sandbox.failed_screenshots.add(screenshot_path)
+    page.locator('#trace-include-image').check()
+    page.wait_for_function('() => document.querySelector("#trace-image-state").textContent.includes("失败")')
+    assert page.locator('#trace-response').text_content() == completed_raw
+    assert page.locator('#trace-request').text_content() == json.dumps(full_request, ensure_ascii=False, indent=2)
+    sandbox.failed_screenshots.remove(screenshot_path)
+    page.locator('#trace-include-image').uncheck()
+    sandbox.hold_next(screenshot_path)
+    page.locator('#trace-include-image').check()
+    sandbox.wait_pending(screenshot_path)
+    page.locator('[data-trace-id="11"]').click()
+    sandbox.release(screenshot_path)
+    page.wait_for_timeout(100)
+    assert not page.locator('#trace-include-image').is_checked()
+    assert page.locator('#trace-response').text_content() == sandbox.invalid_raw
+    assert PNG_DATA_URL not in page.locator('#trace-request').text_content()
+    report['checks'].append('Failed or delayed image expansion preserves raw response and cannot cross trace selection')
+
+    network = sandbox.summary(13, 'A', 'network_error', '2026-12-07T10:04:00+00:00', 'Model API request failed (ReadTimeout)')
+    sandbox.summaries['A'].append(network)
+    sandbox.details[13] = {**network, 'request_json': sandbox.request_json, 'response_body': ''}
+    page.locator('[data-trace-id="13"]').wait_for(state='visible', timeout=6500)
+    page.locator('[data-trace-id="13"]').click()
+    page.wait_for_function('() => document.querySelector("#trace-status").textContent.includes("network_error")')
+    assert '未收到' in page.locator('#trace-response-state').inner_text()
+    assert page.locator('#trace-error').inner_text() == network['error']
+    assert page.locator('#trace-response').text_content() == ''
+    report['checks'].append('Network failures explicitly explain missing raw responses and preserve their diagnostic error')
+
+    # A completing summary invalidates even a detail GET that is still in flight.
+    race_path = '/api/sessions/A/traces/14'
+    racing = sandbox.summary(14, 'A', 'pending', '2026-12-07T10:05:00+00:00', None)
+    sandbox.summaries['A'].append(racing)
+    sandbox.details[14] = {**racing, 'request_json': sandbox.request_json, 'response_body': ''}
+    page.locator('[data-trace-id="14"]').wait_for(state='visible', timeout=6500)
+    sandbox.hold_next(race_path)
+    page.locator('[data-trace-id="14"]').click()
+    sandbox.wait_pending(race_path)
+    received = {**racing, 'status': 'response_received', 'http_status': 200, 'completed_at': '2026-12-07T10:05:02+00:00'}
+    sandbox.summaries['A'][-1] = received
+    sandbox.details[14] = {**received, 'request_json': sandbox.request_json, 'response_body': 'Fresh race response'}
+    page.wait_for_function('() => document.querySelector("#trace-response").textContent === "Fresh race response"', timeout=6500)
+    sandbox.release(race_path)
+    page.wait_for_timeout(100)
+    assert page.locator('#trace-response').text_content() == 'Fresh race response'
+    final = {**received, 'status': 'invalid_decision', 'error': 'Decision validation failed'}
+    sandbox.summaries['A'][-1] = final
+    sandbox.details[14] = {**final, 'request_json': sandbox.request_json, 'response_body': 'Fresh race response'}
+    page.wait_for_function('() => document.querySelector("#trace-status").textContent.includes("invalid_decision")', timeout=6500)
+    assert page.locator('#trace-error').inner_text() == 'Decision validation failed'
+    report['checks'].append('Summary changes supersede stale in-flight detail and refresh response_received to final validation status')
+
+    page.locator('[data-trace-id="14"]').click()  # Collapse before preserving an unchanged list signature.
+    sandbox.hold_next('/api/sessions/B/traces')
+    page.locator('[data-session="B"]').click()
+    sandbox.wait_pending('/api/sessions/B/traces')
+    page.locator('[data-session="A"]').click()
+    page.locator('[data-session="A"].active').wait_for(state='visible')
+    page.locator('[data-trace-id="14"]').wait_for(state='visible')
+    sandbox.release('/api/sessions/B/traces')
+    page.wait_for_timeout(100)
+    assert page.locator('[data-trace-id="20"]').count() == 0
+    assert page.locator('[data-trace-id="14"]').is_visible()
+    report['checks'].append('Rapid A to B to A selection restores the unchanged A list and ignores the delayed B summary')
+
+    # Leaving and reopening the tab must not accept its earlier delayed detail.
+    sandbox.hold_next('/api/sessions/A/traces/11')
+    page.locator('[data-panel="conversation"]').click()
+    page.locator('[data-session="B"]').click()
+    page.locator('[data-session="B"].active').wait_for(state='visible')
+    page.locator('[data-session="A"]').click()
+    page.locator('[data-session="A"].active').wait_for(state='visible')
+    page.locator('#tab-events').click()
+    page.locator('[data-trace-id="11"]').wait_for(state='visible')
+    page.locator('[data-trace-id="11"]').click()
+    sandbox.wait_pending('/api/sessions/A/traces/11')
+    page.locator('[data-panel="memory"]').click()
+    page.locator('#tab-events').click()
+    page.wait_for_function('(expected) => document.querySelector("#trace-response").textContent === expected', arg=sandbox.invalid_raw)
+    sandbox.release('/api/sessions/A/traces/11')
+    page.wait_for_timeout(100)
+    assert page.locator('#trace-response').text_content() == sandbox.invalid_raw
+    report['checks'].append('Reopening the trace tab ignores the earlier delayed detail and reloads the selected call')
+
     page.locator('[data-panel="conversation"]').click()
     before = len(sandbox.calls(suffix='/traces'))
     page.locator('[data-panel="memory"]').click()
+    page.wait_for_timeout(2200)
     assert len(sandbox.calls(suffix='/traces')) == before, 'Trace summaries loaded outside Activity'
     page.locator('#tab-events').click()
     page.locator('[data-trace-id="11"]').wait_for(state='visible')
@@ -326,7 +483,7 @@ def main():
         if sandbox:
             for item in list(sandbox.pending):
                 try:
-                    item['route'].fulfill(status=item['status'], json=item['payload'])
+                    sandbox.release(item['path'])
                 except Exception:
                     pass
         if browser:
