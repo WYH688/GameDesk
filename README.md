@@ -4,6 +4,10 @@ Game Desk 为每个游戏会话创建独立的 Linux 图形桌面，在桌面内
 
 输入游戏地址与玩家目标即可创建会话。每段对话对应一个小游戏，规则与记忆只用于该对话；即使游戏地址相同，新对话也独立。项目包含键盘操作的 2048 与鼠标操作的目标点击示例，均使用同一套观察与动作接口。
 
+## Demo
+
+[Watch the GameDesk demo video](docs/media/gamedesk-demo.mp4)
+
 ## 安装与启动
 
 准备 Python 3.12 或更新版本，以及已经启动 Linux 容器引擎的 Docker Desktop。Windows 上需要可用的 WSL2 后端。首次构建会下载 Chromium、桌面组件和 Python 依赖，耗时取决于网络。
